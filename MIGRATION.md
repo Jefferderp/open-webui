@@ -1,6 +1,6 @@
 # Switch a pip installation — UNMAINTAINED fork
 
-Only for a healthy **open-webui 0.13.5** installation on Python 3.11 or 3.12. Do not downgrade a newer database. This wheel replaces the existing `open-webui` distribution in the same environment. It keeps the `open-webui serve` entry point, upstream branding, schema, and dependencies. No export/import or second server is required. Do not uninstall first.
+The pinned commands below are only for a healthy **open-webui 0.13.5** installation on Python 3.11 or 3.12. Do not downgrade a newer database. This wheel replaces the existing `open-webui` distribution in the same environment. It keeps the `open-webui serve` entry point, upstream branding, schema, and dependencies. No export/import or second server is required. Do not uninstall first.
 
 ## Before switching
 
@@ -8,7 +8,7 @@ Only for a healthy **open-webui 0.13.5** installation on Python 3.11 or 3.12. Do
 2. Let current generations and queues finish. Unsent browser drafts and browser-only queues cannot be recovered by the fork. Stop **all** service workers. Make a private, verified backup outside the installation: the whole data directory including uploads, SQLite database and sidecars, vector storage, `.webui_secret_key` from the service working directory or existing `WEBUI_SECRET_KEY`, and configuration. Separately snapshot any external database, object store and vector store. With no override, locate the pip data directory using `python -c 'from importlib.metadata import distribution; print(distribution("open-webui").locate_file("open_webui/data"))'`. Confirm the actual path before copying. Do not proceed without a backup.
 3. Keep the same user, interpreter, data paths, database, key and working directory. Do not run both packages against the database concurrently.
 
-## Install the first release (Linux, Bash)
+## Install the 0.13.5 re-release (Linux, Bash)
 
 Run after those checks, in the existing environment. The version guard intentionally rejects other installations.
 
@@ -18,14 +18,14 @@ Run after those checks, in the existing environment. The version guard intention
   python -c 'from importlib.metadata import version; assert version("open-webui") == "0.13.5"'
   dir=$(mktemp -d)
   cd "$dir"
-  base=https://github.com/Jefferderp/open-webui-queue/releases/download/v0.13.5-queue.1
-  wheel=open_webui-0.13.5+queue.1-py3-none-any.whl
+  base=https://github.com/Jefferderp/open-webui/releases/download/v0.13.5-queue.2
+  wheel=open_webui-0.13.5+queue.2-py3-none-any.whl
   curl -fLsS --retry 3 "$base/SHA256SUMS" -o SHA256SUMS
   curl -fLsS --retry 3 "$base/${wheel/+/%2B}" -o "$wheel"
   sha256sum --check SHA256SUMS
   python -m pip install --upgrade --no-deps "./$wheel"
   python -m pip check
-  python -c 'from importlib.metadata import version; assert version("open-webui") == "0.13.5+queue.1"'
+  python -c 'from importlib.metadata import version; assert version("open-webui") == "0.13.5+queue.2"'
 )
 ```
 
@@ -37,9 +37,9 @@ Enable message queuing in settings. In a saved chat you own, start a long reply.
 
 ## Update or roll back
 
-For future fork releases use the matching wheel and checksum from [GitHub Releases](https://github.com/Jefferderp/open-webui-queue/releases), not a plain PyPI upgrade, which can replace the fork. `--no-deps` is appropriate only for the exact matching upstream base. Review each new base before upgrading.
+For future fork releases use the matching wheel and checksum from [GitHub Releases](https://github.com/Jefferderp/open-webui/releases), not a plain PyPI upgrade, which can replace the fork. `--no-deps` is appropriate only for the exact matching upstream base. The latest release may be a different base. For a different base, read the upstream migration notes, test with a backup, and install the verified wheel **without** `--no-deps` to allow dependency changes. A newer base may migrate your database; do not use the 0.13.5 rollback below on that database. Roll back across versions only with the corresponding pre-upgrade data and environment.
 
-To switch back, drain the queue, stop all workers again and back up the current data. In the same environment run:
+To switch back from a **0.13.5-based** wheel, drain the queue, stop all workers again and back up the current data. In the same environment run:
 
 ```bash
 python -m pip install --no-deps --force-reinstall 'open-webui==0.13.5'

@@ -3,11 +3,15 @@
 > [!WARNING]
 > **No support, security updates or upstream sync promised.** This is a personal fork, not an official release. For a maintained installation use [upstream Open WebUI](https://github.com/open-webui/open-webui).
 
-Based on **0.13.5**. Escape no longer stops chat generation. The Stop button remains. Saved personal chats queue messages on the server, one per turn in submission order, even with the browser closed. No new database tables.
+Escape no longer stops chat generation. The Stop button remains. Saved personal chats queue messages on the server, one per turn in submission order, even with the browser closed. No new database tables.
 
-**[Install from pip or roll back](MIGRATION.md)** · [Wheel releases](https://github.com/Jefferderp/open-webui-queue/releases) · [Builds](https://github.com/Jefferderp/open-webui-queue/actions/workflows/queue-release.yml)
+**[Install from pip or roll back](MIGRATION.md)** · [Wheel releases](https://github.com/Jefferderp/open-webui/releases) · [Builds](https://github.com/Jefferderp/open-webui/actions/workflows/queue-release.yml)
 
-The `queue` branch is the fork. Increment `FORK_VERSION` before pushing a release. Actions builds the wheel, tests the upgrade from upstream and publishes each new version once to GitHub Releases, never to PyPI. The original README below describes upstream, not how to install this fork.
+The `queue` branch is the fork. [FORK_VERSION](FORK_VERSION) gives the upstream version plus the fork revision. GitHub Actions checks the latest stable upstream GitHub Release every six hours and on manual runs. It tries a non-forced merge, keeps this fork’s `.github` directory, and starts each new base at `+queue.1`. For a fork-only release, increment the revision and push to `queue`.
+
+Actions builds the wheel and tests a pip upgrade from the matching PyPI version before pushing an automatic merge and publishing to GitHub Releases. Conflicts outside `.github` or failed checks stop the update. Review failed runs, merge manually if needed, retain the fork workflows and set `FORK_VERSION` to match `package.json`. Reruns skip published versions. Automated releases trust upstream code, are not manually reviewed, and never install themselves or publish to PyPI.
+
+The original README below describes upstream, not how to install this fork.
 
 ---
 

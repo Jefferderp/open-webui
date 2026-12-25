@@ -490,8 +490,6 @@ async def process_pending_internal_messages(
                         message_id, parent_chat_id, user_id, messages[message_id], db=session
                     )
 
-        await notify_queue_change(parent_chat_id, user.id, assistant_message_id)
-
         chat_context = copy.deepcopy(run.get('chat_context') or {})
         # Runs saved before chat_context was introduced only have the assembled prompt.
         if run.get('chat_context') is None and run.get('system_prompt'):
@@ -539,6 +537,18 @@ async def process_pending_internal_messages(
         request = await _build_request(source_request, user.id, internal=False)
         request.state.chat_context = chat_context
         await source_request.app.state.CHAT_COMPLETION_HANDLER(request, form_data, user=user)
+
+        from open_webui.socket.main import sio
+
+        await sio.emit(
+            'events',
+            {
+                'chat_id': parent_chat_id,
+                'message_id': assistant_message_id,
+                'data': {'type': 'chat:reload'},
+            },
+            room=f'user:{user.id}',
+        )
 
 
 async def insert_internal_message(

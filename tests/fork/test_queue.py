@@ -21,7 +21,7 @@ from open_webui.socket.main import sio
 class QueueTest(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.chat = str(uuid4())
-        self.user = NS(id='owner', name='Owner', role='user')
+        self.user = NS(id='owner', name='Owner', role='user', archived_at=None)
         self.handler = AsyncMock()
         self.request = NS(app=NS(state=NS(redis=None, CHAT_COMPLETION_HANDLER=self.handler)), state=NS())
         async with get_async_db() as db:
@@ -33,7 +33,8 @@ class QueueTest(unittest.IsolatedAsyncioTestCase):
             'childrenIds': [], 'timestamp': 1,
         })
         self.emit = self.enterContext(patch.object(sio, 'emit', new_callable=AsyncMock))
-        self.enterContext(patch.object(queue, 'has_active_tasks', AsyncMock(return_value=True)))
+        active = 'has_active_runs' if hasattr(queue, 'has_active_runs') else 'has_active_tasks'
+        self.enterContext(patch.object(queue, active, AsyncMock(return_value=True)))
         self.enterContext(patch.object(queue.Users, 'get_user_by_id', AsyncMock(return_value=self.user)))
         self.enterContext(patch.object(queue, '_build_request', AsyncMock(return_value=self.request)))
 
@@ -61,6 +62,17 @@ class QueueTest(unittest.IsolatedAsyncioTestCase):
             reply = form['id']
             rows = await ChatMessages.get_messages_map_by_chat_id(self.chat)
             self.assertEqual(rows[reply]['childrenIds'], ['z', 'a', 'b'][index + 1:])
+
+    async def test_reload_follows_turn_dispatch(self):
+        await self.enqueue('next')
+        await ChatMessages.upsert_message('r', self.chat, self.user.id, {'done': True})
+        self.emit.reset_mock()
+        notifications = []
+        self.emit.side_effect = lambda *a, **kw: notifications.append(self.handler.await_count)
+        await queue.process_pending_internal_messages(
+            self.request, self.chat, self.user.id, {'model_id': 'test'}, reply_id='r'
+        )
+        self.assertEqual(notifications, [1])
 
     async def test_delete_preserves_running_reply(self):
         await self.enqueue('first')
