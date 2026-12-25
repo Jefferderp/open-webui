@@ -31,7 +31,7 @@ Run after those checks, in the existing environment. The version guard intention
 
 Restart with the original service command. Hard-refresh the UI on each client. Check login, old chats, files, models and settings before resuming normal use. If you see the first-run setup page, stop immediately and check paths and environment; do not create another admin.
 
-## Upgrading to Fork Settings (0.14.3+queue.3)
+## Upgrading to Fork Settings (0.14.3+queue.4)
 
 The 0.13.5 commands above are for the older queue-only release. For the new features, use the backup and shutdown steps above. Test on a **copy** before crossing upstream versions: 0.14.3 can migrate your database. Use Python supported by the target version and allow dependency upgrades.
 
@@ -39,8 +39,8 @@ The 0.13.5 commands above are for the older queue-only release. For the new feat
 (
   set -euo pipefail
   cd "$(mktemp -d)"
-  base=https://github.com/Jefferderp/open-webui/releases/download/v0.14.3-queue.3
-  wheel=open_webui-0.14.3+queue.3-py3-none-any.whl
+  base=https://github.com/Jefferderp/open-webui/releases/download/v0.14.3-queue.4
+  wheel=open_webui-0.14.3+queue.4-py3-none-any.whl
   curl -fLsS --retry 3 "$base/SHA256SUMS" -o SHA256SUMS
   curl -fLsS --retry 3 "$base/${wheel/+/%2B}" -o "$wheel"
   sha256sum --check SHA256SUMS

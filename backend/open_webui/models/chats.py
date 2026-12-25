@@ -1410,14 +1410,20 @@ class ChatTable:
                 # Check under the same lock as insertion: a stale browser may not
                 # know about a pause that committed while the request was in flight.
                 parent = messages.get(parent_id) or {}
-                if (respect_pause and not existing and chat.user_id == user.id
-                        and parent.get('role') == 'assistant' and (parent.get('meta') or {}).get('queue_paused')):
+                if (respect_pause and chat.user_id == user.id
+                    and parent.get('role') == 'assistant' and (parent.get('meta') or {}).get('queue_paused')):
                     from open_webui.utils.fork_settings import fork_enabled
 
                     ui = getattr(getattr(user, 'settings', None), 'ui', None) or {}
                     if fork_enabled(user, 'enhancedQueue') and ui.get('enableMessageQueue') is not False:
+                        from open_webui.utils.fork_queue import pending_user_turn
                         from open_webui.utils.subagents import append_queued_message
 
+                        if existing:
+                            # A lost acknowledgement must not start or rewrite a paused turn.
+                            if pending_user_turn(existing) and (existing.get('user_id') or chat.user_id) == user.id:
+                                return {'queued': True}
+                            raise HTTPException(409, 'Message already exists. Refresh before retrying.')
                         rows = await ChatMessages.get_messages_map_by_chat_id(chat_id, db=db) or {}
                         await append_queued_message(db, chat, user, user_message, parent, rows, True)
                         return {'queued': True}

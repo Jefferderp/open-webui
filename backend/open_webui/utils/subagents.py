@@ -206,6 +206,14 @@ async def queue_user_message(
                 parent_id = user_message['parentId'] = last_id
             reply = messages.get(parent_id)
             enhanced = fork_enabled(user, 'enhancedQueue')
+            existing = messages.get(user_message['id'])
+            if enhanced and existing:
+                # Retries can arrive after another client edited or reordered the item.
+                if pending_user_turn(existing) and (existing.get('user_id') or chat.user_id) == user.id:
+                    return True
+                from fastapi import HTTPException
+
+                raise HTTPException(409, 'Message already exists. Refresh before retrying.')
             # Checked under the lock the reply's own cleanup takes, so the message can't be left unanswered.
             if not reply or not (
                 (enhanced and (reply.get('meta') or {}).get('queue_paused'))

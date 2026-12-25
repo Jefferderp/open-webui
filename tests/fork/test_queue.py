@@ -55,6 +55,27 @@ class QueueTest(unittest.IsolatedAsyncioTestCase):
             self.request, self.chat, self.user.id, {'model_id': 'test'}, reply_id='r'
         )
 
+    async def test_retry_does_not_dispatch_a_paused_turn(self):
+        await self.manage('pause', [])
+        await self.enqueue('retry')
+        message = {'id': 'retry', 'parentId': 'r', 'content': 'retry'}
+        with patch.object(Chats, 'has_chat_access', AsyncMock(return_value=True)):
+            turn = await Chats.insert_chat_turn(self.chat, self.user, message, [{'message_id': 'dup', 'model_id': 'test', 'meta': {}, 'modelName': 'test'}])
+        self.assertTrue(turn.get('queued'))
+        messages = await ChatMessages.get_messages_map_by_chat_id(self.chat)
+        self.assertNotIn('dup', messages)
+        self.assertEqual(messages['retry']['meta']['status'], 'pending')
+
+    async def test_retry_does_not_move_or_overwrite_a_pending_turn(self):
+        await self.enqueue('first')
+        await self.enqueue('second')
+        await self.manage('edit', ['first', 'second'], message_id='first', expected_content='first', content='revised')
+        before = await ChatMessages.get_messages_map_by_chat_id(self.chat)
+        self.assertTrue(await self.enqueue('first'))
+        after = await ChatMessages.get_messages_map_by_chat_id(self.chat)
+        self.assertEqual(after['first'], before['first'])
+        self.assertEqual(after['r']['childrenIds'], before['r']['childrenIds'])
+
     async def test_normal_send_from_stale_client_respects_paused_reply(self):
         await self.finish()
         await self.manage('pause', [])
