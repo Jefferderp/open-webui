@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { getAccessToken, clearAccessToken } from '$lib/stores/session';
+	import { draftKey, draftSync } from './drafts';
 	import { getMachines } from '$lib/apis/machines';
 	import { resolveToolApprovalMode } from '$lib/utils/toolPermissions';
 	import type { AppLayoutContext, MachineContext } from '$lib/types';
@@ -18,6 +19,7 @@
 	const appLayout = getContext<AppLayoutContext | undefined>('appLayout');
 
 	import { goto, beforeNavigate, afterNavigate } from '$app/navigation';
+	import { startChat } from './Tabs/navigation';
 	import { page } from '$app/stores';
 
 	import { get, writable, type Unsubscriber, type Writable } from 'svelte/store';
@@ -104,6 +106,7 @@
 	} from '$lib/utils';
 	import { announce } from '$lib/utils/announce';
 	import { AudioQueue } from '$lib/utils/audio';
+	import { serverQueue, updateQueue, type QueueUpdate } from './queueControls';
 	import { RealtimeCall, getBridgeTurnState, type BridgeSubmission } from '$lib/utils/realtime';
 	import { acquireWakeLock } from '$lib/utils/wakeLock';
 	import { routeAvatarAnimation } from '$lib/utils/voice-avatar';
@@ -213,6 +216,7 @@
 
 	export let chatIdProp = '';
 	export let initialPage = '';
+	$: classicNavigation = $settings?.fork?.classicNavigation !== false;
 	let mainChatHref = '/';
 	// A team's page fills the main tab, as a folder's does.
 	$: mainTeamId =
@@ -333,7 +337,8 @@
 						return;
 					}
 					window.history.replaceState(window.history.state, '', `${location.pathname}${search}`);
-					if ($chatId) await initNewChat({ temporary: value });
+					// Don't carry private text or attachments across a mode switch.
+					if ($chatId || useServerInput()) await initNewChat({ temporary: value });
 					else temporaryChat.set(value);
 				};
 
@@ -524,6 +529,7 @@
 	let webSearchActive = false;
 	let showWebSearchConfirm = false;
 	let pendingWebSearchPrompt: string | null = null;
+	let pendingDraftFiles: any[] | null = null;
 	let webSearchConfirmed = false;
 
 	// Before webSearchActive, so it sees the new defaults in the same update
@@ -553,8 +559,12 @@
 		}, 0);
 	};
 
+	// Inline folder sends handle confirmation and pending uploads in the main composer.
+	const opensFolderTab = () =>
+		!classicNavigation && $selectedFolder && !$chatId && !($voiceCall && callMode === 'current');
+
 	const handleWebSearchToggle = (enabled: boolean) => {
-		if ($selectedFolder && !$chatId && !($voiceCall && callMode === 'current')) return;
+		if (opensFolderTab()) return;
 		if (enabled && $config?.features?.enable_web_search_confirmation && !webSearchConfirmed) {
 			webSearchEnabled = false;
 			pendingWebSearchPrompt = null;
@@ -763,7 +773,7 @@
 			showTabs.set(false);
 		}
 		const last = history.currentId ? history.messages[history.currentId] : null;
-		if (last?.role === 'assistant' && !last.done && !usesBackendQueue()) {
+		if (last?.role === 'assistant' && !last.done && (!enhancedQueue || !usesBackendQueue())) {
 			chatRequestQueues.update((queues) => ({
 				...queues,
 				[$chatId]: [
@@ -1101,7 +1111,7 @@
 	};
 
 	const restoreChatInput = async (storageChatInput: string | null) => {
-		if (!storageChatInput || $temporaryChat) {
+		if (!storageChatInput || $temporaryChat || useServerInput()) {
 			return false;
 		}
 
@@ -3244,20 +3254,23 @@
 	// The layout keeps this component mounted; route changes update only the main pane.
 	let routeInitialized = false;
 	const followRoute = async () => {
-		const preserveTabs = routeInitialized;
+		const firstLoad = !routeInitialized;
+		const preserveTabs = !classicNavigation && routeInitialized;
 		routeInitialized = true;
+		if (classicNavigation) showTabs.set(false);
 		await tick();
 		const id = $page.route.id === '/(app)/c/[id]' ? ($page.params.id ?? null) : null;
 		if ($pendingChatRequest?.id !== id) pendingChatRequest.set(null);
 		if (id) {
-			if (await openInFolder(id, preserveTabs)) return;
+			if (!classicNavigation && (await openInFolder(id, preserveTabs))) return;
 			if ($page.params.id !== id) return;
 			chatIdProp = id;
 		} else if ($page.params.folderId || $page.url.pathname === '/') {
 			selectedFolder.set($page.data.folder ?? null);
 			if ($page.data.folder && $page.data.cached) void refreshFolder($page.data.folder.id);
 			// On a first load the input is on screen before set-up, so what was entered there stays.
-			await initNewChat({ preserveTabs, preserveInput: !preserveTabs, url: $page.url });
+			if (classicNavigation && $page.url.searchParams.has('new-chat')) folderSection = 'overview';
+			await initNewChat({ preserveTabs, preserveInput: firstLoad, url: $page.url });
 		} else if (mainTeamId) {
 			selectedFolder.set(null);
 			await initNewChat({ preserveTabs });
@@ -3598,7 +3611,8 @@
 		if (!preserveInput) prompt = '';
 		files = [];
 		const chatInputPrompt =
-			!prompt && (await restoreChatInput(sessionStorage.getItem(getChatInputKey())))
+			!prompt && !(classicNavigation && draftTaskId && $page.state.taskPrompt) &&
+			(await restoreChatInput(sessionStorage.getItem(getChatInputKey())))
 				? prompt
 				: null;
 		if (input) files = [...input.files, ...files];
@@ -3612,7 +3626,7 @@
 		}
 		chatIdProp = '';
 		loadedChatIdProp = '';
-		if (preserveTabs) {
+		if (preserveTabs || (classicNavigation && !embedded)) {
 			chat = null;
 			serverContextUsage = null;
 		}
@@ -3759,6 +3773,9 @@
 					}
 				}
 			}
+		} else if (classicNavigation && draftTaskId && $page.state.taskPrompt) {
+			files = [];
+			messageInput?.setText($page.state.taskPrompt);
 		} else if (searchParams.get('q')) {
 			const q = searchParams.get('q') ?? '';
 
@@ -4128,7 +4145,17 @@
 		}
 	};
 
+	$: enhancedQueue = $settings?.fork?.enhancedQueue !== false;
 	let processingQueueChats = new Set<string>();
+
+	// Keep the upstream batch boundary when the fork queue is off.
+	const nextBatch = (queue: any[]) => {
+		const boundary = queue.findIndex((entry) =>
+			entry.files.some((file: any) => file.type === 'filesystem')
+		);
+		if (enhancedQueue || embedded || boundary === 0) return queue.slice(0, 1);
+		return boundary < 0 ? [...queue] : queue.slice(0, boundary);
+	};
 
 	const processNextInQueue = async (targetChatId: string) => {
 		if (processingQueueChats.has(targetChatId) || targetChatId !== $chatId) return;
@@ -4139,7 +4166,7 @@
 		if (
 			(lastMessage?.role === 'assistant' &&
 				!lastMessage.done &&
-				!usesBackendQueue()) ||
+				!usesBackendQueue(queue.flatMap((m) => m.files ?? []))) ||
 			queue.some((m) =>
 				(m.files ?? []).some((file) => ['uploading', 'error'].includes(file.status))
 			)
@@ -4148,36 +4175,45 @@
 		}
 
 		processingQueueChats.add(targetChatId);
-		const item = queue[0];
+		const batch = nextBatch(queue);
+		const ids = new Set(batch.map((entry) => entry.id));
 		try {
 			chatRequestQueues.update((q) => ({
 				...q,
-				[targetChatId]: (q[targetChatId] ?? []).filter((m) => m.id !== item.id)
+				[targetChatId]: (q[targetChatId] ?? []).filter((m) => !ids.has(m.id))
 			}));
-			const result = await submitPrompt(item.prompt, item.files);
-			if (result?.status === 'rejected' || result?.status === 'deferred') {
+			const result = await submitPrompt(
+				batch.map((m) => m.prompt).join('\n\n'),
+				batch.flatMap((m) => m.files)
+			);
+			if (enhancedQueue && (result?.status === 'rejected' || result?.status === 'deferred')) {
 				throw new Error('Message not submitted. Retry from the queue.');
 			}
 		} catch (error) {
 			chatRequestQueues.update((q) => ({
 				...q,
-				[targetChatId]: [{ ...item, error: String(error) }, ...(q[targetChatId] ?? [])]
+				[targetChatId]: [
+					...batch.map((entry) => ({ ...entry, error: String(error) })),
+					...(q[targetChatId] ?? [])
+				]
 			}));
 		} finally {
 			processingQueueChats.delete(targetChatId);
 		}
 		// Flush pre-chat drafts to the server individually once a saved chat ID exists.
-		if (usesBackendQueue() && $chatRequestQueues[targetChatId]?.length) {
+		if (enhancedQueue && usesBackendQueue() && $chatRequestQueues[targetChatId]?.length) {
 			await processNextInQueue(targetChatId);
 		}
 	};
 
-	const usesBackendQueue = () =>
+	const usesBackendQueue = (messageFiles: any[] = []) =>
 		($settings?.enableMessageQueue ?? true) &&
 		!$temporaryChat &&
 		!!$chatId &&
 		!isTemporaryChatId($chatId) &&
-		(chat?.user_id ?? $user?.id) === $user?.id;
+		(chat?.user_id ?? $user?.id) === $user?.id &&
+		(enhancedQueue || !messageFiles.some((file) => file.type === 'filesystem'));
+
 	// Messages the backend queued under the reply shown, listed with the browser's queue.
 	$: backendQueue = (
 		(history.currentId ? history.messages[history.currentId]?.childrenIds : null) ?? []
@@ -4189,7 +4225,9 @@
 				message.meta?.status === 'pending' &&
 				message.meta?.internal !== true
 		)
-		.sort((a: any, b: any) => (a.meta.queue_position ?? 0) - (b.meta.queue_position ?? 0));
+		.sort((a: any, b: any) =>
+			enhancedQueue ? (a.meta.queue_position ?? 0) - (b.meta.queue_position ?? 0) : 0
+		);
 	$: messageQueue = [
 		...backendQueue.map((message: any) => ({
 			id: message.id,
@@ -4198,6 +4236,30 @@
 		})),
 		...($chatRequestQueues[$chatId] ?? [])
 	];
+	$: managedQueue = serverQueue({
+		enabled:
+			$settings?.fork?.enhancedQueue !== false &&
+			!$temporaryChat &&
+			!callInProgress &&
+			usesBackendQueue() &&
+			(backendQueue.length > 0 || !messageQueue.length),
+		chatId: $chatId,
+		chat,
+		userId: $user?.id,
+		reply: history.currentId ? history.messages[history.currentId] : undefined,
+		pending: backendQueue
+	});
+	const onQueueUpdate: QueueUpdate = (queue, change) =>
+		updateQueue(queue, change, {
+			token: getAccessToken(),
+			current: () =>
+				chatLoadController.signal.aborted || (chatIdProp && chatIdProp !== $chatId)
+					? null
+					: managedQueue,
+			stop: stopResponse,
+			reload: () => loadChat(),
+			error: (message) => toast.error($i18n.t(message))
+		});
 
 	const removeFromBackendQueue = async (id: string) => {
 		const message = history.messages[id];
@@ -4232,9 +4294,9 @@
 			}));
 			await stopResponse(false);
 			await tick();
-			if ($chatId !== targetChatId) throw new Error('Chat changed before submission.');
+			if (enhancedQueue && $chatId !== targetChatId) throw new Error('Chat changed before submission.');
 			const result = await submitPrompt(item.prompt, item.files);
-			if (result?.status === 'rejected' || result?.status === 'deferred') {
+			if (enhancedQueue && (result?.status === 'rejected' || result?.status === 'deferred')) {
 				throw new Error('Message not submitted. Retry from the queue.');
 			}
 		} catch (error) {
@@ -4705,7 +4767,7 @@
 		bridgeRequest: { userMessageId: string; modelId: string } | null = null
 	) => {
 		if (selectedModels.includes('')) throw new Error($i18n.t('Model not selected'));
-		if ($selectedFolder && !$chatId && !bridgeRequest && !($voiceCall && callMode === 'current')) {
+		if (!bridgeRequest && opensFolderTab()) {
 			if (tabs?.openFeatureTab('chat', false, getEmbeddedDraft(inputContent, inputFiles))) {
 				atSelectedModel = undefined;
 				draftTaskId = null;
@@ -4737,7 +4799,7 @@
 			!bridgeRequest &&
 			lastMessage?.role === 'assistant' &&
 			(lastMessage.done === false || backendQueue.length > 0) &&
-			usesBackendQueue();
+			usesBackendQueue(_files);
 
 		// Create user message
 		let userMessageId = bridgeRequest?.userMessageId ?? uuidv4();
@@ -5303,8 +5365,7 @@
 			return { status: 'rejected' };
 		}
 
-		const openingFolderTab =
-			$selectedFolder && !$chatId && !bridgeRequest && !($voiceCall && callMode === 'current');
+		const openingFolderTab = !bridgeRequest && opensFolderTab();
 		if (
 			!openingFolderTab &&
 			$config?.features?.enable_web_search_confirmation &&
@@ -5312,6 +5373,7 @@
 			!webSearchConfirmed
 		) {
 			pendingWebSearchPrompt = bridgeRequest ? null : (userPrompt ?? '');
+			pendingDraftFiles = syncedDraft && !bridgeRequest ? files : null;
 			openWebSearchConfirm();
 			return { status: 'deferred' };
 		}
@@ -5347,7 +5409,7 @@
 			(files.length > 0 && files.some((file) => ['uploading', 'error'].includes(file.status)))
 		) {
 			if (bridgeRequest) return { status: 'deferred' };
-			if (usesBackendQueue()) {
+			if (enhancedQueue && usesBackendQueue()) {
 				// Do not present an unuploaded browser File as a durable queued message.
 				toast.error('Finish or remove incomplete uploads before sending.');
 				return { status: 'rejected' };
@@ -5356,6 +5418,7 @@
 				...q,
 				[$chatId]: [...(q[$chatId] ?? []), { id: uuidv4(), prompt: userPrompt, files }]
 			}));
+			void syncedDraft?.clear();
 			messageInput?.setText('');
 			prompt = '';
 			files = [];
@@ -5371,7 +5434,7 @@
 				)
 			: lastMessage && lastMessage.role === 'assistant' && !lastMessage.done;
 
-		if (isGenerating && (bridgeRequest || !usesBackendQueue())) {
+		if (isGenerating && (bridgeRequest || !usesBackendQueue(files))) {
 			if (bridgeRequest) return { status: 'deferred' };
 			if ($settings?.enableMessageQueue ?? true) {
 				// Enqueue the request
@@ -5381,6 +5444,7 @@
 					[$chatId]: [...(q[$chatId] ?? []), { id: uuidv4(), prompt: userPrompt, files: _files }]
 				}));
 				// Clear input
+				void syncedDraft?.clear();
 				messageInput?.setText('');
 				prompt = '';
 				files = [];
@@ -5393,6 +5457,7 @@
 		}
 
 		// Clear input and submit
+		void syncedDraft?.clear();
 		messageInput?.setText('');
 		prompt = '';
 		const _files = structuredClone(files);
@@ -5542,10 +5607,13 @@
 
 		// Single request — backend fans out to all models
 		const primaryModelId = selectedModelIds[0];
-		const primaryModel = getModel(primaryModelId);
+		const primaryModel = primaryModelId ? getModel(primaryModelId) : null;
 		const primaryResponseMessageId = messageIdsList[0]?.message_id;
 		let submittedRunIds: string[] = [];
 
+		if (enhancedQueue && (!primaryModel || !primaryResponseMessageId)) {
+			return { status: 'rejected' as const };
+		}
 		if (primaryModel && primaryResponseMessageId) {
 			const chatEventEmitter = await getChatEventEmitter(primaryModel.id, _chatId);
 
@@ -5566,6 +5634,7 @@
 						regenerationMessageId
 					}
 				);
+				if (enhancedQueue && (!completion || completion.error)) return { status: 'rejected' as const };
 				submittedRunIds = completion?.run_ids ?? (completion?.run_id ? [completion.run_id] : []);
 			} finally {
 				if (chatEventEmitter) clearInterval(chatEventEmitter);
@@ -6421,6 +6490,80 @@
 		if (res && $chatId === id) chat = res;
 	};
 
+	// A component is scoped to one account. Never adopt another account's editor contents.
+	const draftOwner = $user?.id;
+	$: serverDrafts = $settings?.fork?.serverDrafts !== false && !embedded;
+	const useServerInput = () =>
+		serverDrafts &&
+		!mainChatHref.startsWith('/folders/') &&
+		(!isShared || !mainChatHref.startsWith('/c/'));
+	$: serverKey = draftKey({
+		enabled: serverDrafts && draftOwner === $user?.id && !mainTeamId && !isTemporaryEnforced(),
+		owner: $user?.id,
+		loading: loading || !!(chatIdProp && chatIdProp !== $chatId),
+		temporary: $temporaryChat || (!!$chatId && !isSavedChatId($chatId)),
+		embedded,
+		id: $chatId,
+		href: history.currentId && !$chatId ? '' : mainChatHref,
+		chat
+	});
+
+	let syncedDraft: ReturnType<typeof draftSync> | null = null;
+	let stopDraft: (() => void) | undefined;
+	const openDraft = (key: string | null, owner?: string) => {
+		stopDraft?.();
+		stopDraft = undefined;
+		if (!key || !owner) return null;
+		const url = `${WEBUI_API_BASE_URL}/chats/drafts/${encodeURIComponent(key)}?user_id=${encodeURIComponent(owner)}`;
+		const sync = draftSync(
+			async (body) => {
+				const token = getAccessToken();
+				const response = await fetch(url, {
+					method: body ? 'PUT' : 'GET',
+					headers: {
+						...(token && { Authorization: `Bearer ${token}` }),
+						'Content-Type': 'application/json'
+					},
+					body: JSON.stringify(body),
+					keepalive: !!body && body.prompt.length < 12000
+				});
+				if (!response.ok) throw response.status;
+				return response.json();
+			},
+			(draft) => {
+				prompt = draft.prompt;
+				files = draft.files;
+				messageInput?.setText(prompt);
+			},
+			(error) =>
+				toast.warning(
+					error === 409
+						? 'Draft changed elsewhere. Copy your edits and reload before continuing.'
+						: 'Could not sync this draft.'
+				)
+		);
+		const connection = $socket;
+		const changed = (event: { key: string; version: number }) => {
+			if (event.key === key) void sync.changed(event.version);
+		};
+		connection?.on('draft:changed', changed);
+		connection?.on('connect', sync.refresh);
+		window.addEventListener('focus', sync.refresh);
+		window.addEventListener('pagehide', sync.flush);
+		stopDraft = () => {
+			connection?.off('draft:changed', changed);
+			connection?.off('connect', sync.refresh);
+			window.removeEventListener('focus', sync.refresh);
+			window.removeEventListener('pagehide', sync.flush);
+			sync.close(serverDrafts && $user?.id === owner);
+		};
+		void sync.refresh();
+		return sync;
+	};
+	$: syncedDraft = openDraft(serverKey, draftOwner);
+	$: syncedDraft?.change(prompt, files);
+	onDestroy(() => stopDraft?.());
+
 	const MAX_DRAFT_LENGTH = 5000;
 	let saveDraftTimeout: ReturnType<typeof setTimeout> | null = null;
 	// chatIdProp is empty for chats started from the home page (URL set via replaceState)
@@ -6478,6 +6621,7 @@
 	});
 
 	const saveDraft = async (draft: any, chatId: string | null = null, debounce = true) => {
+		if (useServerInput()) return;
 		if (saveDraftTimeout) {
 			clearTimeout(saveDraftTimeout);
 		}
@@ -6579,6 +6723,12 @@
 	const confirmWebSearch = async () => {
 		const userPrompt = pendingWebSearchPrompt;
 		pendingWebSearchPrompt = null;
+		if (pendingDraftFiles && (files !== pendingDraftFiles || prompt !== userPrompt)) {
+			pendingDraftFiles = null;
+			toast.warning('Draft changed. Review the text and attachments before sending.');
+			return;
+		}
+		pendingDraftFiles = null;
 		webSearchConfirmed = true;
 
 		if (userPrompt !== null) {
@@ -6983,7 +7133,7 @@
 						<Navbar
 							tabbed={fullWidthTabs}
 							{tabTitleEditor}
-							{chatMenu}
+							chatMenu={classicNavigation && !$chatId && $selectedFolder ? folderTabActions : chatMenu}
 							{chatStatus}
 							{saveChat}
 							bind:tabActions
@@ -7005,7 +7155,7 @@
 							}}
 							{history}
 							title={$chatTitle}
-							initNewChat={startNewChat}
+							initNewChat={classicNavigation ? () => startChat() : startNewChat}
 							{onTemporaryChange}
 							{deleteChatHandler}
 						/>
@@ -7165,6 +7315,8 @@
 										{messageQueue}
 										{chatTodos}
 										askUser={savedAskUserPrompt ?? socketAskUserPrompt}
+										{managedQueue}
+										{onQueueUpdate}
 										onQueueSendNow={sendQueuedMessageNow}
 										onQueueEdit={editQueuedMessage}
 										onQueueDelete={deleteQueuedMessage}
@@ -7298,6 +7450,8 @@
 										{messageQueue}
 										{chatTodos}
 										askUser={savedAskUserPrompt ?? socketAskUserPrompt}
+										{managedQueue}
+										{onQueueUpdate}
 										onQueueSendNow={sendQueuedMessageNow}
 										onQueueEdit={editQueuedMessage}
 										onQueueDelete={deleteQueuedMessage}
@@ -7327,7 +7481,8 @@
 									: 'items-center'}"
 							>
 								<Placeholder
-									onNewFolderChat={() => tabs?.openFeatureTab('chat')}
+									onNewFolderChat={() =>
+										classicNavigation ? startChat($selectedFolder?.id) : tabs?.openFeatureTab('chat')}
 									onOpenFiles={(target, path, type) => tabs?.openMachinePath(target, path, type)}
 									bind:folderTabActions
 									bind:folderSection
@@ -7378,6 +7533,8 @@
 									{onUpdate}
 									{messageQueue}
 									askUser={savedAskUserPrompt ?? socketAskUserPrompt}
+									{managedQueue}
+									{onQueueUpdate}
 									onQueueSendNow={sendQueuedMessageNow}
 									onQueueEdit={editQueuedMessage}
 									onQueueDelete={deleteQueuedMessage}

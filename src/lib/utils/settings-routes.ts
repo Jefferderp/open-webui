@@ -1,6 +1,7 @@
 // Readable addresses for the settings tabs: /settings/<slug> and /settings/admin/<slug>.
 const SETTINGS_SLUGS: Record<string, string> = {
 	general: 'preferences',
+	fork: 'fork',
 	shortcuts: 'keyboard',
 	audio: 'audio',
 	account: 'profile',

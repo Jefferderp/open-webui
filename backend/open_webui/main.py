@@ -269,6 +269,7 @@ from open_webui.utils.chat_variables import (
     normalize_chat_variables,
 )
 from open_webui.utils.embeddings import generate_embeddings
+from open_webui.utils.fork_settings import fork_enabled
 from open_webui.utils.headers import get_headers_and_cookies
 from open_webui.utils.images.connections import migrate_legacy_image_config
 from open_webui.utils.json_codec import JSONCodec
@@ -1350,6 +1351,7 @@ async def chat_completion(
             ):
                 raise HTTPException(status_code=404, detail='Temporary chat expired or unavailable')
 
+        two_stage_titles = fork_enabled(user, 'twoStageTitles')
         initial_title_generation = None
         if is_new_chat and tasks and TASKS.TITLE_GENERATION in tasks and model.get('owned_by') != 'router':
             initial_title_generation = tasks.pop(TASKS.TITLE_GENERATION)
@@ -1456,6 +1458,15 @@ async def chat_completion(
                                 placeholder['modelIdx'] = assistant_message['modelIdx']
                             history_messages[assistant_message_id] = placeholder
 
+                    # Match fan-out ownership by reply ID, even for duplicate models.
+                    primary_reply_id = all_assistant_ids[0] if all_assistant_ids else None
+                    title_meta = None
+                    if two_stage_titles and user_message_id and primary_reply_id and (
+                        initial_title_generation is not None or TASKS.TITLE_GENERATION in (tasks or {})
+                    ):
+                        title_meta = {
+                            'auto_title': {'prompt': user_message_id, 'replies': [primary_reply_id], 'expected': 'New Chat'}
+                        }
                     await Chats.insert_new_chat(
                         chat_id,
                         user.id,
@@ -1482,6 +1493,7 @@ async def chat_completion(
                             variables=chat_variables,
                             folder_id=metadata.get('folder_id'),
                         ),
+                        internal_meta=title_meta,
                     )
                     await publish_event(
                         request,
@@ -1536,10 +1548,10 @@ async def chat_completion(
                             log.debug('Error inserting chat files: %s', e)
                             pass
 
-                    if initial_title_generation is not None and all_assistant_ids:
+                    if initial_title_generation is not None and primary_reply_id:
                         title_metadata = {
                             **metadata,
-                            'message_id': all_assistant_ids[0],
+                            'message_id': primary_reply_id,
                         }
                         event_emitter = await get_event_emitter(title_metadata, update_db=False)
                         title_ctx = {
@@ -1548,6 +1560,7 @@ async def chat_completion(
                             'user': user,
                             'metadata': title_metadata,
                             'tasks': {TASKS.TITLE_GENERATION: initial_title_generation},
+                            'initial_title': True,
                             'event_emitter': event_emitter,
                         }
 
@@ -1558,6 +1571,9 @@ async def chat_completion(
                                 log.exception('Error generating initial chat title')
 
                         asyncio.create_task(run_initial_title_generation())
+                        # Restore before fan-out so secondary models still lose chat-level tasks.
+                        if two_stage_titles and initial_title_generation:
+                            tasks = {**(tasks or {}), TASKS.TITLE_GENERATION: True}
                 else:
                     chat = existing_chat
                     if chat is None or not await Chats.has_chat_access(chat_id, user, permission='write', chat=chat):
@@ -1576,6 +1592,11 @@ async def chat_completion(
 
                         # A pending message belongs to the server until its own turn starts.
                         if await queue_user_message(request, chat_id, user, user_message, parent_id):
+                            if not fork_enabled(user, 'enhancedQueue') and user_message.get('parentId') != parent_id:
+                                event_emitter = await get_event_emitter(
+                                    {**metadata, 'message_id': user_message['id']}, update_db=False
+                                )
+                                await event_emitter({'type': 'chat:reload'})
                             return {'status': True, 'queued': True, 'chat_id': chat_id}
                     if assistant_message_id:
                         message = await Chats.get_message_by_id_and_message_id(chat_id, assistant_message_id)
@@ -1623,6 +1644,8 @@ async def chat_completion(
                                 log.exception('Failed to cancel chat.user_message timers for chat %s', chat_id)
 
                     if chat.user_id == user.id:
+                        if two_stage_titles and TASKS.TITLE_GENERATION in (tasks or {}):
+                            metadata['expected_chat_title'] = (chat.chat or {}).get('title', 'New Chat')
                         selected_chat_models = user_message.get('models') or [
                             assistant_message['model_id'] for assistant_message in message_ids
                         ]
@@ -1749,10 +1772,14 @@ async def chat_completion(
                     return {'status': True, 'chat_id': metadata.get('chat_id'), 'paused': True}
                 # Titled after routing, on the model the router picked.
                 if is_new_chat and tasks and TASKS.TITLE_GENERATION in tasks and routed:
-                    title_tasks = {TASKS.TITLE_GENERATION: tasks.pop(TASKS.TITLE_GENERATION)}
+                    title_tasks = {TASKS.TITLE_GENERATION: tasks[TASKS.TITLE_GENERATION]}
+                    if not two_stage_titles:
+                        tasks.pop(TASKS.TITLE_GENERATION)
                     title_ctx = await build_chat_response_context(
                         request, form_data, user, model, metadata, title_tasks, []
                     )
+
+                    title_ctx['initial_title'] = True
 
                     async def run_router_title_generation():
                         try:

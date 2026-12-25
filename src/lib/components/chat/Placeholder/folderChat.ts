@@ -1,6 +1,6 @@
 import { goto } from '$app/navigation';
 import { get } from 'svelte/store';
-import { socket, selectedFolder } from '$lib/stores';
+import { socket, selectedFolder, settings } from '$lib/stores';
 import { updateFolderChatLists } from '$lib/stores/folderStates';
 import type { AppLayoutContext } from '$lib/types';
 import type { WorkspaceChat } from '$lib/utils/folders';
@@ -14,8 +14,7 @@ function markRead(chat: WorkspaceChat) {
 }
 
 /**
- * Opens a chat from the folder view in an internal tab beside it, the same way mention
- * links open pages. Modifier clicks keep the browser's new-tab behaviour.
+ * Modifier clicks keep the browser's new-tab behaviour in both modes.
  */
 export function openFolderChat(
 	chat: WorkspaceChat,
@@ -30,7 +29,7 @@ export function openFolderChat(
 		return;
 	}
 	event?.preventDefault();
-	if (appLayout?.openPageTab) {
+	if (get(settings)?.fork?.classicNavigation === false && appLayout?.openPageTab) {
 		appLayout.openPageTab({ href, label: chat.title });
 	} else {
 		selectedFolder.set(null);

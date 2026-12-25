@@ -110,6 +110,7 @@ from open_webui.utils.filter import (
     get_filter_functions,
     process_filter_functions,
 )
+from open_webui.utils.fork_settings import fork_enabled
 from open_webui.utils.images.connections import get_requested_image_model
 from open_webui.utils.json_codec import JSONCodec
 from open_webui.utils.mcp.apps import MCPAppResult
@@ -4078,6 +4079,61 @@ def update_assistant_message_from_stream(assistant_message, raw) -> bool:
     return done
 
 
+async def _two_stage_title(ctx, messages, model_id, enabled, user):
+    if len(messages) != 2:
+        return
+    prompt, reply = messages
+    if prompt['role'] != 'user' or reply['role'] != 'assistant':
+        return
+    initial = ctx.get('initial_title', False)
+    chat_id = ctx['metadata']['chat_id']
+    text = replace_skill_mentions_with_labels(prompt.get('content') or '').strip()
+    inputs = [{'role': 'user', 'content': text}]
+    if not initial:
+        answer = reply.get('content') or get_output_text(reply.get('output'))
+        if reply.get('done') is not True or reply.get('error') or not answer.strip():
+            return
+        inputs.append({'role': 'assistant', 'content': answer})
+
+    ui = getattr(getattr(user, 'settings', None), 'ui', None) or {}
+    enabled = (
+        enabled
+        and (ui.get('title') or {}).get('auto') is not False
+        and await Config.get('system_model.title.enable')
+    )
+    if not initial and not enabled:
+        return
+    # A non-generative upstream fallback is terminal, not permission to refine later.
+    stage = ('initial' if enabled else 'fallback') if initial else 'final'
+    if not await Chats.claim_auto_title(chat_id, prompt['id'], reply['id'], stage):
+        return
+
+    title = None
+    if enabled:
+        try:
+            res = await generate_title(
+                ctx['request'], {'model': model_id, 'messages': inputs, 'chat_id': chat_id}, user
+            )
+            choices = res.get('choices', []) if isinstance(res, dict) else []
+            if len(choices) == 1:
+                message = choices[0]['message']
+                raw = message.get('content') or message.get('reasoning_content') or ''
+                title = JSONCodec.loads(raw[raw.find('{') : raw.rfind('}') + 1]).get('title')
+        except Exception:
+            log.debug('Could not generate %s title', stage, exc_info=True)
+
+    if not isinstance(title, str) or not title.strip():
+        if not initial:
+            return  # Never replace a good prompt title with a failed refinement.
+        title = text[:100].rstrip() + '...' if len(text) > 100 else text
+        if str(model_id).startswith('agent:'):
+            title = text[:50]
+    if title:
+        updated = await Chats.update_chat_title_by_id(chat_id, title.strip(), auto_stage=stage)
+        if updated and ctx['event_emitter']:
+            await ctx['event_emitter']({'type': 'chat:title', 'data': updated.title})
+
+
 async def background_tasks_handler(ctx):
     request = ctx['request']
     form_data = ctx['form_data']
@@ -4086,7 +4142,8 @@ async def background_tasks_handler(ctx):
     tasks = ctx['tasks']
     event_emitter = ctx['event_emitter']
 
-    if not await get_verified_user_by_id(user.id):
+    verified_user = await get_verified_user_by_id(user.id)
+    if not verified_user:
         return
 
     # Messages the user sent while this reply ran are answered now; follow-ups for it would go unused.
@@ -4154,6 +4211,28 @@ async def background_tasks_handler(ctx):
     if message and 'model' in message:
         model_id = ctx.get('model', {}).get('id', message['model'])
         if tasks and messages:
+            branch_expected_title = None
+            if (
+                TASKS.TITLE_GENERATION in tasks
+                and is_saved_chat_id(metadata.get('chat_id'))
+                and fork_enabled(user, 'twoStageTitles')
+            ):
+                # A rename or completed refinement clears the marker. Never let a
+                # late first turn or regeneration fall through to an unguarded write.
+                tasks = dict(tasks)
+                enabled = tasks.pop(TASKS.TITLE_GENERATION)
+                try:
+                    if ctx.get('initial_title') or len(messages) <= 2:
+                        await _two_stage_title(ctx, messages, model_id, enabled, verified_user)
+                    elif not (metadata.get('regeneration_message_id') or metadata.get('assistant_message_id')):
+                        # A branch includes inherited context and requests a normal upstream title.
+                        chat = await Chats.get_chat_metadata_by_id(metadata['chat_id'])
+                        if chat and 'auto_title' not in (chat.meta or {}):
+                            branch_expected_title = metadata.get('expected_chat_title') or (chat.chat or {}).get('title') or 'New Chat'
+                            tasks[TASKS.TITLE_GENERATION] = enabled
+                except Exception:
+                    log.exception('Error generating two-stage chat title')
+
             if TASKS.FOLLOW_UP_GENERATION in tasks and tasks[TASKS.FOLLOW_UP_GENERATION]:
                 follow_up_messages = list(messages)
                 assistant_message = ctx.get('assistant_message')
@@ -4268,7 +4347,7 @@ async def background_tasks_handler(ctx):
                             updated = None
                             if title:
                                 updated = await Chats.update_chat_title_by_id(
-                                    metadata['chat_id'], title, expected_title=expected_title
+                                    metadata['chat_id'], title, expected_title=expected_title or branch_expected_title
                                 )
 
                             if updated:
@@ -6677,7 +6756,8 @@ async def streaming_chat_response_handler(response, ctx):
                         break
                     # A user's queued next turn must not truncate this tool loop.
                     if is_saved_chat_id(metadata.get('chat_id')) and any(
-                        meta.get('internal') is True and meta.get('type') == 'message'
+                        (meta.get('internal') is True and meta.get('type') == 'message')
+                        or (not fork_enabled(user, 'enhancedQueue') and meta.get('internal') is not True)
                         for meta in await ChatMessages.get_pending_message_metas(
                             metadata['chat_id'], metadata['message_id']
                         )

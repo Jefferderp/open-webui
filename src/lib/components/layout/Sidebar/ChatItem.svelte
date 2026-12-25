@@ -25,6 +25,9 @@
 	import { goto, invalidate, invalidateAll } from '$app/navigation';
 	import { navigating, page } from '$app/stores';
 	import { onMount, getContext, createEventDispatcher, tick } from 'svelte';
+	import { activityFor, sidebarActivityKey, type SidebarActivity } from '$lib/stores/sidebarActivity';
+	import GenerationElapsed from './GenerationElapsed.svelte';
+	const insights = getContext<SidebarActivity>(sidebarActivityKey);
 	import { LinkPreview } from 'bits-ui';
 	import { readable, type Readable } from 'svelte/store';
 	import CheckIcon from '$lib/components/icons/Check.svelte';
@@ -32,7 +35,6 @@
 		archiveChatById,
 		cloneChatById,
 		deleteChatById,
-		getAllTags,
 		getChatById,
 		getChatListByTagName,
 		markChatUnreadById,
@@ -50,11 +52,11 @@
 		chatTitle as _chatTitle,
 		mobile,
 		showSidebar,
-		tags,
 		settings,
 		user
 	} from '$lib/stores';
 	import { refreshSidebar, setChatTitle } from '$lib/stores/chatList';
+	import { refreshChatMenus } from '../chatPin';
 	import { updateFolderChatLists } from '$lib/stores/folderStates';
 	import { getCachedChat, pendingChatRequest, requestChat } from '$lib/stores/chatCache';
 	import { closeChatTabs } from '$lib/stores/chatViewStates';
@@ -182,6 +184,8 @@
 		id !== $chatId &&
 		!active &&
 		(effectiveReadAt === null || (updatedAt !== null && updatedAt > effectiveReadAt));
+	$: detail = $insights && activityFor($insights, { id, active, pending_approval: pendingApproval }, unread);
+	$: hasDetail = detail && (detail.started || detail.queued || detail.status);
 	$: showInlineActions =
 		id === $chatId ||
 		confirmEdit ||
@@ -234,6 +238,7 @@
 			showSidebar.set(false);
 		} else if (
 			// On its folder's page, the chat opens as a tab there instead of leaving the folder.
+			$settings?.fork?.classicNavigation === false &&
 			folderId &&
 			!$chatId &&
 			$selectedFolder?.id === folderId &&
@@ -347,10 +352,7 @@
 			(button) => button.id
 		);
 
-		await Promise.all([
-			refreshSidebar(getAccessToken()),
-			getAllTags(getAccessToken()).then((value) => tags.set(value))
-		]);
+		await refreshChatMenus();
 		await tick();
 		if (!restoreFocus || document.activeElement !== document.body) return;
 
@@ -679,6 +681,24 @@
 		>
 			{title}
 		</div>
+		{#if detail && hasDetail}
+			<span class="shrink-0 self-center flex items-center gap-1 ps-1 text-[0.6875rem] text-base-500 dark:text-base-400">
+				{#if detail.started}
+					<span title={$i18n.t('Generating...')}><GenerationElapsed started={detail.started} /></span>
+				{:else if detail.status === 'failed'}
+					<span class="text-red-600 dark:text-red-400">{$i18n.t('Failed')}</span>
+				{:else if detail.status === 'interrupted'}
+					<span class="text-amber-700 dark:text-amber-400">{$i18n.t('Interrupted')}</span>
+				{:else if detail.status === 'completed'}
+					<span class="text-emerald-600 dark:text-emerald-400" role="img" title={$i18n.t('Completed, unread')} aria-label={$i18n.t('Completed, unread')}>✓</span>
+				{/if}
+				{#if detail.queued}
+					<span class="rounded bg-base-100 px-1 dark:bg-base-800" title={$i18n.t('Queued')}>
+						<span class="sr-only">{$i18n.t('Queued')}:</span>+{detail.queued}
+					</span>
+				{/if}
+			</span>
+		{/if}
 	</div>
 
 	{#if updatedAt ?? createdAt}
@@ -690,7 +710,7 @@
 	{/if}
 
 	<!-- Time ago indicator -->
-	{#if (updatedAt ?? createdAt) && !showInlineActions && !($mobile && (!readonly || canRename))}
+	{#if !hasDetail && (updatedAt ?? createdAt) && !showInlineActions && !($mobile && (!readonly || canRename))}
 		<div
 			class="shrink-0 self-center text-[0.625rem] text-base-400 dark:text-base-500 ps-2"
 			aria-hidden="true"

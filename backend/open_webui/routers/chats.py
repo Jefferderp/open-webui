@@ -23,6 +23,7 @@ from open_webui.config import (
 from open_webui.constants import ERROR_MESSAGES
 from open_webui.events import EVENTS, publish_event
 from open_webui.internal.db import get_async_session
+from open_webui.utils.fork_settings import fork_enabled
 from open_webui.models.access_grants import AccessGrants
 from open_webui.models.chat_messages import ChatMessages
 from open_webui.models.chat_views import ChatViewStateForm, ChatViewStates, read_bounded_view
@@ -46,6 +47,7 @@ from open_webui.models.folders import Folders
 from open_webui.models.shared_chats import ChatShareMode, ShareChatForm, SharedChatResponse, SharedChats
 from open_webui.models.tags import TagModel, Tags, get_tag_id
 from open_webui.models.users import UserModel
+from open_webui.routers import chat_drafts
 from open_webui.socket.main import get_event_emitter
 from open_webui.runs import (
     get_response_streams_by_chat_id,
@@ -60,6 +62,7 @@ from open_webui.utils.auth import bearer_security, get_admin_user, get_current_u
 from open_webui.utils.chat_fork import build_fork_history
 from open_webui.utils.context_compaction import compact_chat_branch, get_chat_context_usage
 from open_webui.utils.json_codec import JSONCodec
+from open_webui.utils.fork_queue import QueueChange, change_queue
 from open_webui.utils.misc import get_message_list
 from open_webui.utils.models import get_all_models
 from open_webui.utils.tool_permissions import DEFAULT_TOOL_PERMISSIONS_AUTO_PROMPT, get_tool_permissions_auto_config
@@ -70,6 +73,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 log = logging.getLogger(__name__)
 
 router = APIRouter()
+router.include_router(chat_drafts.router)
 
 CHAT_CONFIG_KEYS = {
     'CONTEXT_COMPACTION_MODEL': 'chat.context_compaction.model',
@@ -382,6 +386,19 @@ async def require_chat_import_permission(request: Request, user, db: AsyncSessio
             status_code=status.HTTP_403_FORBIDDEN,
             detail=ERROR_MESSAGES.ACCESS_PROHIBITED,
         )
+
+
+class SidebarActivityForm(BaseModel):
+    ids: list[str] = Field(min_length=1, max_length=200)
+
+
+@router.post('/sidebar/activity')
+async def sidebar_activity(
+    form: SidebarActivityForm, user=Depends(get_verified_user), db: AsyncSession = Depends(get_async_session)
+):
+    if not fork_enabled(user, 'sidebarActivity'):
+        return {}
+    return await Chats.get_sidebar_activity(user.id, form.ids, db)
 
 
 # Get Chat List
@@ -1870,6 +1887,11 @@ async def update_chat_message_by_id(
     return await chat_response(await Chats.get_chat_by_id(id) or chat, db=db)
 
 
+@router.post('/{id}/queue')
+async def manage_queue(request: Request, id: str, form_data: QueueChange, user=Depends(get_verified_user)):
+    return await change_queue(request, id, form_data, user)
+
+
 @router.delete('/{id}/messages/{message_id}', response_model=ChatResponse | None)
 async def delete_chat_message_by_id(
     request: Request,
@@ -1893,17 +1915,18 @@ async def delete_chat_message_by_id(
         )
 
     removed = ((chat.chat or {}).get('history', {}).get('messages', {})).get(message_id) or {}
-    chat = await Chats.delete_message_from_chat_by_id_and_message_id(id, message_id)
+    enhanced = fork_enabled(user, 'enhancedQueue')
+    chat = await Chats.delete_message_from_chat_by_id_and_message_id(id, message_id, preserve_queue=enhanced)
     if not chat:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail=ERROR_MESSAGES.ACCESS_PROHIBITED,
         )
 
-    if (removed.get('meta') or {}).get('status') == 'pending':
+    if (enhanced or fork_enabled(user, 'sidebarActivity')) and (removed.get('meta') or {}).get('status') == 'pending':
         from open_webui.utils.subagents import notify_queue_change
 
-        await notify_queue_change(id, chat.user_id, message_id)
+        await notify_queue_change(id, chat.user_id, message_id, activity_only=not enhanced)
     await publish_event(
         request,
         EVENTS.MESSAGE_DELETED,

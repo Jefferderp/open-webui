@@ -11,6 +11,8 @@
 	import {
 		user,
 		chats,
+		chatRequestQueues,
+		activeChatTabId,
 		settings,
 		chatId,
 		tags,
@@ -65,6 +67,27 @@
 		togglePin
 	} from '$lib/stores/pins';
 	import { onMount, getContext, setContext, tick, onDestroy } from 'svelte';
+	import { createSidebarActivity, filterChats, sidebarActivityKey } from '$lib/stores/sidebarActivity';
+	import { getSidebarActivity } from '$lib/apis/chats';
+
+	// The sidebar mounts before the account's settings have loaded.
+	export let activityEnabled = false;
+	const insights = createSidebarActivity(
+		(ids, signal) => getSidebarActivity(getAccessToken(), ids, signal),
+		chatRequestQueues
+	);
+	setContext(sidebarActivityKey, insights);
+	$: insights.configure(activityEnabled ? $user?.id ?? null : null);
+	$: if (activityEnabled && $user?.id) {
+		insights.watch('main', $chats);
+		insights.watch('pins', $pinned.flatMap((item) => (item.type === 'chat' ? [item.chat] : [])));
+	}
+	$: if ($insights.enabled) {
+		if ($chatId) insights.read($chatId);
+		if ($activeChatTabId) insights.read($activeChatTabId);
+	}
+	$: visibleChats = $chats && filterChats($insights, $chats);
+	onDestroy(() => insights.configure(null));
 	import { writable } from 'svelte/store';
 
 	const i18n: any = getContext('i18n');
@@ -855,6 +878,7 @@
 			applyFolderUnreadCounts(res.folder_unread_counts);
 		}
 		setAllChatsRead();
+		if (activityEnabled) insights.read();
 		for (const folder of Object.values(folderRegistry)) {
 			folder?.setAllChatsRead?.();
 		}
@@ -1091,6 +1115,7 @@
 
 	onMount(() =>
 		onSocketRestored(() => {
+			if (activityEnabled) insights.refresh();
 			initChannels();
 			initTeams();
 			refreshChatRows();
@@ -1222,6 +1247,7 @@
 			};
 		};
 	}) => {
+		if (activityEnabled) insights.event(event);
 		if (event.data?.type === 'chat:active') {
 			updateFolderChatLists({
 				id: event.chat_id,
@@ -1325,7 +1351,11 @@
 		selectedFolder.set(null);
 		closeMobileSidebar();
 
-		if (appLayout?.initNewChat && !$page.url.pathname.startsWith('/teams/'))
+		if (
+			$settings?.fork?.classicNavigation === false &&
+			appLayout?.initNewChat &&
+			!$page.url.pathname.startsWith('/teams/')
+		)
 			await appLayout.initNewChat({ preserveTabs: true });
 		else await goto('/');
 	};
@@ -1936,6 +1966,13 @@
 						</div>
 					</div>
 
+					{#if $insights.enabled}
+						<label class="mx-3 flex cursor-pointer items-center gap-2 py-1 text-xs text-base-600 dark:text-base-300">
+							<input type="checkbox" checked={$insights.only} on:change={insights.toggle} />
+							{$i18n.t('Active chats only')}
+						</label>
+					{/if}
+
 					<div class="flex flex-col space-y-1.5" use:sortableSections>
 						{#each visibleSections as sectionId (sectionId)}
 							<div data-section-id={sectionId}>
@@ -2408,11 +2445,11 @@
 
 										<div class=" flex-1 flex flex-col overflow-y-auto scrollbar-hidden">
 											<div class="pt-1.5">
-												{#if $chats}
+												{#if visibleChats}
 													<div role="list">
-														{#each $chats as chat, idx (`chat-${chat?.id ?? idx}`)}
+														{#each visibleChats as chat, idx (`chat-${chat?.id ?? idx}`)}
 															<div role="listitem">
-																{#if idx === 0 || (idx > 0 && chat.time_range !== $chats[idx - 1].time_range)}
+																{#if idx === 0 || (idx > 0 && chat.time_range !== visibleChats[idx - 1].time_range)}
 																	<h3
 																		class="w-full ps-2.5 text-xs text-base-500 dark:text-base-500 font-normal {idx ===
 																		0
@@ -2472,7 +2509,14 @@
 														{/each}
 													</div>
 
-													{#if chatListReady && !allChatsLoaded}
+													{#if $insights.only && !visibleChats.length}
+														<div class="px-2 py-1 text-xs text-base-500">{$i18n.t('No active chats')}</div>
+													{/if}
+													{#if $insights.only && chatListReady && !allChatsLoaded}
+														<button class="px-2 py-1 text-xs text-base-500" disabled={chatListLoading} on:click={loadMoreChats}>
+															{$i18n.t('Show more')}
+														</button>
+													{:else if chatListReady && !allChatsLoaded}
 														<Loader
 															on:visible={(e) => {
 																if (!chatListLoading) {

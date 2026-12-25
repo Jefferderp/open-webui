@@ -1,0 +1,79 @@
+"""Idle queue resumes use the halted run, not a browser or a stale chat snapshot."""
+import unittest
+
+import test_queue as base
+from fastapi import HTTPException
+from sqlalchemy import select
+
+from open_webui.models.chat_views import ChatViewState
+
+
+class ResumeTest(unittest.IsolatedAsyncioTestCase):
+    asyncSetUp = base.QueueTest.asyncSetUp
+    enqueue = base.QueueTest.enqueue
+    manage = base.QueueTest.manage
+
+    async def states(self):
+        async with base.get_async_db() as db:
+            return list(await db.scalars(select(ChatViewState.state).where(ChatViewState.chat_id == self.chat)))
+
+    async def test_idle_resume_uses_private_run(self):
+        await self.enqueue('a')
+        await self.manage('pause', ['a'])
+        self.assertEqual(await self.states(), [])
+        await base.ChatMessages.upsert_message('r', self.chat, self.user.id, {'done': True})
+        run = {
+            'model_id': 'test', 'tool_ids': ['tool'], 'skill_ids': ['skill'], 'filter_ids': ['filter'],
+            'session_id': 'secret', 'variables': {'token': 'secret'},
+            'features': {'web_search': True, 'image_generation': {'model': 'img', 'key': 'secret'}},
+            'chat_context': {
+                'messages': [{'role': 'system', 'content': 'private prompt', 'extra': 'secret'},
+                             {'role': 'user', 'content': 'secret'}],
+                'params': {'temperature': 0, 'stop': ['end'], 'custom_params': {'api_key': 'secret'}},
+                'chat_variables': {'key': 'secret'},
+            },
+        }
+        await base.queue.process_pending_internal_messages(self.request, self.chat, self.user.id, run, reply_id='r')
+        self.handler.assert_not_awaited()
+        states = await self.states()
+        self.assertEqual(len(states), 1)
+        rows = await base.ChatMessages.get_messages_map_by_chat_id(self.chat)
+        chat = await base.Chats.get_chat_by_id(self.chat)
+        self.assertNotIn('private prompt', repr((rows, chat, self.emit.await_args_list, states)))
+        await self.manage('resume', ['a'])
+        self.handler.assert_awaited_once()
+        form = self.handler.await_args.args[1]
+        self.assertEqual(form['messages'][0], {'role': 'system', 'content': 'private prompt'})
+        self.assertEqual(form['params'], {'temperature': 0, 'stop': ['end']})
+        for key in ('tool_ids', 'skill_ids', 'filter_ids'):
+            self.assertEqual(form[key], run[key])
+        self.assertEqual(form['features'], {'web_search': True, 'image_generation': {'model': 'img'}})
+        self.assertNotIn('secret', repr((form, self.request.state.chat_context)))
+        self.assertEqual(await self.states(), [])
+
+    async def test_error_clear_forgets_run(self):
+        await self.enqueue('a')
+        await base.ChatMessages.upsert_message('r', self.chat, self.user.id, {'done': True, 'error': 'oops'})
+        with unittest.mock.patch.object(base.queue, 'has_active_runs', base.AsyncMock(return_value=False)):
+            await base.queue.process_pending_internal_messages(
+                self.request, self.chat, self.user.id, {'model_id': 'test', 'filter_ids': ['f']}
+            )
+        self.assertEqual(len(await self.states()), 1)
+        await self.manage('clear', ['a'])
+        self.assertEqual(await self.states(), [])
+
+    async def test_edit_conflict_and_attachment_only(self):
+        await self.enqueue('a')
+        await self.manage('edit', ['a'], message_id='a', expected_content='a', content='')
+        with self.assertRaises(HTTPException) as conflict:
+            await self.manage('edit', ['a'], message_id='a', expected_content='a', content='stale')
+        self.assertEqual(conflict.exception.status_code, 409)
+        rows = await base.ChatMessages.get_messages_map_by_chat_id(self.chat)
+        self.assertEqual(rows['a']['content'], '')
+
+    async def test_upstream_queue_activity_only(self):
+        self.user.settings = base.NS(ui={'fork': {'enhancedQueue': False, 'sidebarActivity': True}})
+        await self.enqueue('a')
+        self.emit.assert_awaited_once()
+        self.assertEqual(self.emit.await_args.args[1]['data']['type'], 'chat:queue:changed')
+        self.assertEqual(self.emit.await_args.kwargs['room'], 'user:owner')

@@ -32,6 +32,10 @@ from open_webui.utils.misc import (
     is_raster_image_content_type,
 )
 from open_webui.utils.models import get_filtered_models
+from open_webui.utils.fork_queue import (
+    held, mark_launch_failed, notify_after_pause, pending_user_turn, position as _queue_position, resume_settings,
+)
+from open_webui.utils.fork_settings import fork_enabled
 from open_webui.utils.session_records import has_pending_tool_approval
 from open_webui.utils.tool_calling import strip_tool_approval_prompt
 from open_webui.utils.tool_search import strip_deferred_tools_manifest
@@ -139,14 +143,18 @@ async def _build_request(source: Request, user_id: str, *, internal: bool) -> Re
     return request
 
 
-async def notify_queue_change(chat_id: str, user_id: str, message_id: str) -> None:
+async def notify_queue_change(chat_id: str, user_id: str, message_id: str, *, activity_only=False) -> None:
     # Notify only the owner's clients. The database commit is authoritative, even if a socket fails.
     from open_webui.socket.main import sio
 
     try:
         await sio.emit(
             'events',
-            {'chat_id': chat_id, 'message_id': message_id, 'data': {'type': 'chat:reload'}},
+            {
+                'chat_id': chat_id,
+                'message_id': message_id,
+                'data': {'type': 'chat:queue:changed' if activity_only else 'chat:reload'},
+            },
             room=f'user:{user_id}',
         )
     except Exception:
@@ -176,7 +184,10 @@ async def queue_user_message(
             ):
                 return False
             # Same-second writes and partial saves can reorder childrenIds. Allocate under the DB lock.
-            position = max((_queue_position(item) for item in messages.values()), default=0) + 1
+            enhanced = fork_enabled(user, 'enhancedQueue')
+            meta = {'status': 'pending'}
+            if enhanced:
+                meta['queue_position'] = max(map(_queue_position, messages.values()), default=0) + 1
             message = {
                 'id': user_message['id'],
                 'parentId': parent_id,
@@ -187,7 +198,7 @@ async def queue_user_message(
                 'model': reply.get('model'),
                 'user_id': user.id,
                 'user': {'id': user.id, 'name': user.name},
-                'meta': {'status': 'pending', 'queue_position': position},
+                'meta': meta,
                 'timestamp': int(time.time()),
             }
             reply.setdefault('childrenIds', []).append(message['id'])
@@ -196,13 +207,9 @@ async def queue_user_message(
             await ChatMessages.upsert_message(
                 parent_id, chat_id, reply.get('user_id') or chat.user_id, reply, db=session
             )
-    await notify_queue_change(chat_id, user.id, message['id'])
+    if enhanced or fork_enabled(user, 'sidebarActivity'):
+        await notify_queue_change(chat_id, user.id, message['id'], activity_only=not enhanced)
     return True
-
-
-def _queue_position(message: dict) -> int:
-    value = (message.get('meta') or {}).get('queue_position')
-    return value if isinstance(value, int) else 0
 
 
 def is_read_while_working(meta: dict) -> bool:
@@ -217,6 +224,7 @@ async def get_queued_messages(chat_id: str, user_id: str, reply_id: str) -> list
     if not chat or chat.user_id != user_id:
         return []
     messages = ((chat.chat or {}).get('history') or {}).get('messages') or {}
+    enhanced = fork_enabled(await Users.get_user_by_id(user_id), 'enhancedQueue')
     queued = [
         message
         for message in messages.values()
@@ -224,7 +232,7 @@ async def get_queued_messages(chat_id: str, user_id: str, reply_id: str) -> list
         and message.get('parentId') == reply_id
         and (message.get('meta') or {}).get('status') == 'pending'
         # Only inter-agent messages may steer a running agent. User prompts wait for completion.
-        and message['meta'].get('internal') is True
+        and (not enhanced or message['meta'].get('internal') is True)
         and is_read_while_working(message['meta'])
     ]
     # What the user wrote stays apart from what another chat sent.
@@ -343,14 +351,18 @@ async def process_pending_internal_messages(
         if not is_verified_user(user):
             return
 
-        async with Chats._chat_transaction(parent_chat_id) as (session, chat):
+        async with (
+            notify_after_pause(parent_chat_id, user_id) as paused,
+            Chats._chat_transaction(parent_chat_id) as (session, chat),
+        ):
             if not chat or chat.user_id != user_id:
                 return
 
             messages = await ChatMessages.get_messages_map_by_chat_id(parent_chat_id, db=session) or {}
             # A reply waiting on the user's answer or approval has no run; its resumed run picks these up when done.
             current = messages.get(chat.current_message_id) or {}
-            if current.get('done') is not True and has_pending_tool_approval(current.get('output')):
+            enhanced = fork_enabled(user, 'enhancedQueue')
+            if not enhanced and current.get('done') is not True and has_pending_tool_approval(current.get('output')):
                 return
             pending = [
                 message
@@ -375,24 +387,52 @@ async def process_pending_internal_messages(
                     for message in pending
                     if message.get('parentId') == reply_id and is_read_while_working(message.get('meta') or {})
                 ]
-            if not pending:
+            if enhanced:
+                # Filter before picking a batch, including the idle-run fallback.
+                for mid in {m.get('parentId') for m in pending if pending_user_turn(m)}:
+                    parent = messages.get(mid) or {}
+                    if not held(parent):
+                        continue
+                    if mid == chat.current_message_id and parent.get('done'):
+                        await resume_settings(session, chat, mid, save=run)
+                    if not (parent.get('meta') or {}).get('queue_paused'):
+                        parent['meta'] = {**(parent.get('meta') or {}), 'queue_paused': True}
+                        await ChatMessages.upsert_message(mid, parent_chat_id, user_id, parent, db=session)
+                        paused.append(mid)
+                pending = [
+                    m for m in pending if not pending_user_turn(m) or not held(messages.get(m.get('parentId')) or {})
+                ]
+            if not pending or (current.get('done') is not True and has_pending_tool_approval(current.get('output'))):
                 return
 
             # Older installations have no position; retain the saved order for those rows.
-            if (pending[0].get('meta') or {}).get('internal') is not True:
+            if enhanced and (pending[0].get('meta') or {}).get('internal') is not True:
                 pending.sort(key=lambda item: ((item.get('meta') or {}).get('internal') is True, _queue_position(item)))
             first = pending[0]
             first_meta = first.get('meta') or {}
             kind = first_meta['type'] if first_meta.get('internal') is True else 'queued'
             parent_id = first.get('parentId')
+            parent_meta = messages.get(parent_id, {}).get('meta') or {}
+            if enhanced and kind == 'queued' and parent_meta.get('queue_paused') is False:
+                # Consume under the same lock as the turn, even if two resumes race.
+                settings = await resume_settings(session, chat, parent_id)
+                if settings:
+                    context = {**(run.get('chat_context') or {}), **settings.pop('chat_context', {})}
+                    run = {**run, **settings, 'chat_context': context}
             if kind == 'timer' and first_meta.get('timer_id'):
                 timer = await Chats.get_chat_by_id(first_meta['timer_id'])
                 timer_run = ((timer.meta or {}).get('run') if timer else None) or {}
                 if timer_run:
                     run = {**run, **timer_run, 'chat_context': timer_run.get('chat_context')}
             model_id = first.get('model') or run['model_id']
-            if kind in ('timer', 'queued'):
+            if kind == 'timer' or (enhanced and kind == 'queued'):
                 batch = [first]
+            elif kind == 'queued':
+                batch = [
+                    message
+                    for message in pending
+                    if message.get('parentId') == parent_id and (message.get('meta') or {}).get('internal') is not True
+                ]
             else:
                 batch = [
                     message
@@ -495,7 +535,7 @@ async def process_pending_internal_messages(
                 ]
                 run = {**run, 'files': chat_files}
                 machine = next((machine_id_of(f) for f in held_files if f.get('type') == 'filesystem'), None)
-                if machine:
+                if enhanced and machine:
                     run['machine_id'] = machine
             assistant_message = {
                 'id': assistant_message_id,
@@ -511,7 +551,7 @@ async def process_pending_internal_messages(
             # Transfer the unconsumed siblings atomically. A second completion for the old
             # reply can no longer claim one, and reopened clients see them on the new reply.
             moved = []
-            if kind == 'queued':
+            if enhanced and kind == 'queued':
                 for item in pending[1:]:
                     if item.get('parentId') != first.get('parentId') or (item.get('meta') or {}).get('internal'):
                         continue
@@ -588,9 +628,14 @@ async def process_pending_internal_messages(
         if machine_id_of(run):
             form_data['machine_id'] = machine_id_of(run)
 
-        request = await _build_request(source_request, user.id, internal=False)
-        request.state.chat_context = chat_context
-        await source_request.app.state.CHAT_COMPLETION_HANDLER(request, form_data, user=user)
+        try:
+            request = await _build_request(source_request, user.id, internal=False)
+            request.state.chat_context = chat_context
+            await source_request.app.state.CHAT_COMPLETION_HANDLER(request, form_data, user=user)
+        except Exception:
+            if enhanced and kind == 'queued':
+                await mark_launch_failed(parent_chat_id, assistant_message_id, user.id)
+            raise
 
         from open_webui.socket.main import sio
 

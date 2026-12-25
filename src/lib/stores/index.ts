@@ -456,6 +456,7 @@ export type FolderListSection = {
 };
 
 type Settings = {
+	fork?: Record<string, boolean>;
 	pinnedModels?: string[];
 	temporaryChatByDefault?: boolean;
 	detectArtifacts?: boolean;

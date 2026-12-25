@@ -135,6 +135,8 @@
 	import InputModal from '../common/InputModal.svelte';
 	import Skeleton from './Messages/Skeleton.svelte';
 	import Expand from '../icons/Expand.svelte';
+	import type { ServerQueue, QueueUpdate } from './queueControls';
+	import QueueControls from './MessageInput/QueueControls.svelte';
 	import QueuedMessageItem from './MessageInput/QueuedMessageItem.svelte';
 	import TodoList from './Messages/ResponseMessage/TodoList.svelte';
 	import StatusDetails from './StatusDetails.svelte';
@@ -326,6 +328,8 @@
 	}
 
 	export let messageQueue: { id: string; prompt: string; files: any[]; error?: string }[] = [];
+	export let managedQueue: ServerQueue | null = null;
+	export let onQueueUpdate: QueueUpdate = async () => false;
 	export let onQueueSendNow: (id: string) => void = () => {};
 	export let onQueueEdit: (id: string) => void = () => {};
 	export let onQueueDelete: (id: string) => void = () => {};
@@ -2241,11 +2245,21 @@
 						{/if}
 
 						<!-- Queued messages display -->
-						{#if messageQueue.length > 0}
+						{#if managedQueue || messageQueue.length > 0}
 							<div
 								class="mb-1 mx-2 py-0.5 px-1.5 rounded-2xl bg-base-0 dark:bg-base-900/60 border border-base-100 dark:border-base-800/50 overflow-x-hidden overflow-y-auto max-h-[25vh]"
 							>
-								{#each messageQueue as queuedMessage (queuedMessage.id)}
+								{#if managedQueue}
+									{#key JSON.stringify([managedQueue.chatId, managedQueue.parentId])}
+										<QueueControls
+											queue={managedQueue}
+											items={messageQueue.slice(0, managedQueue.ids.length)}
+											onUpdate={onQueueUpdate}
+											onDelete={onQueueDelete}
+										/>
+									{/key}
+								{/if}
+								{#each messageQueue.slice(managedQueue?.ids.length ?? 0) as queuedMessage (queuedMessage.id)}
 									<QueuedMessageItem
 										id={queuedMessage.id}
 										content={queuedMessage.prompt}
@@ -2530,6 +2544,10 @@
 														const isCtrlPressed = e.ctrlKey || e.metaKey; // metaKey is for Cmd key on Mac
 														const suggestionsContainerElement =
 															document.getElementById('suggestions-container');
+
+														if (e.key === 'Escape' && $settings?.fork?.ignoreEscape === false) {
+															stopResponse();
+														}
 
 														if (prompt === '' && e.key == 'ArrowUp') {
 															e.preventDefault();

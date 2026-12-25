@@ -32,14 +32,10 @@
 	import type Chat from './Chat.svelte';
 	import type { OpenMachinePath } from './Messages/machinePaths';
 	import { pageTabKey } from './Tabs/tabs';
+	import { navigatePage, panelTabs, startChat, type PageRequest } from './Tabs/navigation';
 	import Page from './Tabs/Page.svelte';
 	let pageViews: Record<string, Page> = {};
-	let pendingPageTab: {
-		href: string;
-		label: string;
-		inSplit?: boolean;
-		replace?: boolean;
-	} | null = null;
+	let pendingPageTab: PageRequest | null = null;
 	import {
 		canUseCanvas,
 		canUseNotes,
@@ -245,7 +241,10 @@
 	) {
 		const { chatId: savedId, draft } = $chatTabRequest;
 		chatTabRequest.set(null);
-		if (savedId) {
+		if (classicNavigation) {
+			if (savedId) openPageTab({ href: `/c/${savedId}`, label: '' });
+			else if (mainTabFolder?.canEdit) void startChat(mainTabFolder.id, draft);
+		} else if (savedId) {
 			// A chat in this folder opens among the folder's tabs, or shows the tab it already has.
 			const existing = tabs.tabs.find((tab) => tab.kind === 'chat' && tab.chatId === savedId);
 			openPanel({
@@ -264,8 +263,9 @@
 	export let onRenameMainTab: (() => void) | null = null;
 	export let tabActions: import('svelte').Snippet | undefined = undefined;
 	export let tabBarActions: import('svelte').Snippet | undefined = undefined;
-	$: fullWidth = isLargeScreen;
-	$: panelVisible = isLargeScreen || !!$showTabs;
+	$: classicNavigation = $settings?.fork?.classicNavigation !== false;
+	$: fullWidth = isLargeScreen && !classicNavigation;
+	$: panelVisible = fullWidth || !!$showTabs;
 
 	let isLargeScreen = false;
 	let isDragging = false;
@@ -447,8 +447,9 @@
 			// Opening a chat shows that chat, not the page it was left on; a chat tab in front stays there.
 			// A folder opens as it was left; opening it again from inside shows the folder itself.
 			if (isFolderSessionId(id)) {
-				if (id === lastFolderView && !pendingPageTab) panels = activateTab(panels, mainChatTabId);
+				if (!classicNavigation && id === lastFolderView && !pendingPageTab) panels = activateTab(panels, mainChatTabId);
 			} else if (
+				!classicNavigation &&
 				panels.tabs.some(
 					(tab) => activeIds.includes(tab.id) && tab.id !== mainChatTabId && tab.kind === 'page'
 				)
@@ -731,8 +732,9 @@
 			overview: 'grid'
 		})[kind];
 	const toTabDomId = (id: string) => `chat-panel-${encodeURIComponent(id)}`;
-	$: activeTabId = tabs.activeId;
-	$: activeTab = tabs.tabs.find((tab) => tab.id === tabs.activeId);
+	$: displayedTabs = panelTabs(tabs, classicNavigation);
+	$: activeTabId = displayedTabs.activeId;
+	$: activeTab = displayedTabs.tabs.find((tab) => tab.id === displayedTabs.activeId);
 	$: contextTab =
 		activeTab?.id === mainChatTabId
 			? tabs.tabs.find((tab) => tab.id === tabs.history.at(-1))
@@ -774,6 +776,7 @@
 		pushState(canChangeUrl(href) ? href : '', { ...get(page).state, tab });
 	};
 	const showAddressed = () => {
+		if (classicNavigation) return;
 		if (location.pathname !== new URL(mainChatHref, location.origin).pathname) {
 			const href = location.pathname + location.search + location.hash;
 			const active = tabs.tabs.find((tab) => tab.id === tabs.activeId);
@@ -869,12 +872,9 @@
 	// A folder's tabs are not there yet while the chat being left is still shown.
 	const isPanelViewReady = (id: string | null, entry: ChatViewEntry | null) =>
 		!isFolderSessionId(id) || entry?.chatId === id;
-	export const openPageTab = (request: {
-		href: string;
-		label: string;
-		inSplit?: boolean;
-		replace?: boolean;
-	}) => {
+	export const openPageTab = (request: PageRequest) =>
+		navigatePage(request, classicNavigation, openInTab);
+	const openInTab = (request: PageRequest) => {
 		const url = new URL(request.href, location.origin);
 		if (url.origin !== location.origin || !pageTabKey(url)) return;
 		if (!viewReady || !isPanelViewReady(panelChatId, viewEntry)) {
@@ -975,7 +975,7 @@
 		// Once the restored tabs are in place, so they cannot overwrite the choice.
 		void tick().then(() => openPageTab(request));
 	}
-	$: if (viewReady && chatId) {
+	$: if (!classicNavigation && viewReady && chatId) {
 		const duplicate = tabs.tabs.find(
 			(tab) => tab.kind === 'chat' && tab.id !== mainChatTabId && tab.chatId === chatId
 		);
@@ -1123,6 +1123,11 @@
 		if (kind === 'source') return openSource();
 		const view = availableViews.find((view) => view.kind === kind)!;
 		if (kind === 'chat') {
+			// Explicit /side requests belong to the tools drawer, not page navigation.
+			if (classicNavigation && $showTabs !== 'chat') {
+				void startChat(mainTabFolder?.id);
+				return true;
+			}
 			if (!viewReady || !viewEntry) return false;
 			const id = uuidv4();
 			if (mainTabFolder?.canEdit) {
@@ -1189,6 +1194,7 @@
 	): SplitDrop | null => {
 		const internal =
 			!!draggedTabId || event.dataTransfer?.types.includes('application/x-chat-panel-tab');
+		if (classicNavigation && !internal) return null;
 		if (
 			(!internal &&
 				!canDropChat(event) &&
@@ -1537,7 +1543,7 @@
 				}
 				if (
 					!tabs.tabs.length ||
-					(!isLargeScreen && tabs.tabs.every((tab) => tab.id === mainChatTabId))
+					(!fullWidth && panelTabs(tabs, classicNavigation).tabs.every((tab) => tab.id === mainChatTabId))
 				)
 					showTabs.set(false);
 				await tick();
@@ -1659,12 +1665,12 @@
 	const navigateTabs = async (event: KeyboardEvent) => {
 		if (!(event.target instanceof HTMLElement) || event.target.getAttribute('role') !== 'tab')
 			return;
-		const group = tabs.groups.find((group) => group.id === tabs.activeGroupId)!;
-		const index = group.tabIds.indexOf(tabs.activeId);
+		const group = displayedTabs.groups.find((group) => group.id === displayedTabs.activeGroupId)!;
+		const index = group.tabIds.indexOf(activeTabId);
 		if (event.altKey && event.shiftKey && ['ArrowLeft', 'ArrowRight'].includes(event.key)) {
 			event.preventDefault();
-			const tabIndex = groupByTabId[tabs.activeId].tabIds.indexOf(tabs.activeId);
-			tabs = moveTab(tabs, tabs.activeId, tabIndex + (event.key === 'ArrowLeft' ? -1 : 1));
+			const tabIndex = groupByTabId[activeTabId].tabIds.indexOf(activeTabId);
+			tabs = moveTab(tabs, activeTabId, tabIndex + (event.key === 'ArrowLeft' ? -1 : 1));
 			await tick();
 			document.getElementById(toTabDomId(tabs.activeId))?.focus();
 			return;
@@ -1872,14 +1878,14 @@
 					action = () => openBrowser();
 				break;
 			case Shortcut.CLOSE_TAB:
-				if (panelVisible && tabs.activeId)
+				if (panelVisible && activeTabId)
 					action = () => {
-						void closeTab(tabs.activeId);
+						void closeTab(activeTabId);
 					};
 				break;
 			case Shortcut.NEXT_TAB:
 			case Shortcut.PREVIOUS_TAB: {
-				const group = tabs.groups.find((group) => group.id === tabs.activeGroupId);
+				const group = displayedTabs.groups.find((group) => group.id === displayedTabs.activeGroupId);
 				if (!panelVisible || !group || group.tabIds.length < 2) break;
 				const index = group.tabIds.indexOf(group.activeId);
 				const direction = shortcut === Shortcut.NEXT_TAB ? 1 : -1;
@@ -1975,9 +1981,9 @@
 		isMounted &&
 		viewReady &&
 		!chatLoading &&
-		!isLargeScreen &&
+		!fullWidth &&
 		$showTabs === true &&
-		tabs.tabs.every((tab) => tab.id === mainChatTabId)
+		displayedTabs.tabs.every((tab) => tab.id === mainChatTabId)
 	) {
 		const options = [
 			...availableViews
@@ -2066,7 +2072,7 @@
 			return;
 		}
 		poppedHref =
-			type === 'popstate' && to && location.pathname !== to.url.pathname
+			!classicNavigation && type === 'popstate' && to && location.pathname !== to.url.pathname
 				? location.pathname + location.search + location.hash
 				: '';
 		captureView();
@@ -2133,18 +2139,20 @@
 			unsubscribeVisibility();
 			isDestroyed = true;
 			isMounted = false;
-			if (!isLargeScreen) {
+			if (!fullWidth) {
 				showTabs.set(false);
 			}
 			mediaQuery.removeEventListener('change', handleMediaQuery);
 		};
 	});
 	$: activeChatTabId.set(
-		activeTab?.kind === 'chat' && activeTab.id !== mainChatTabId ? (activeTab.chatId ?? null) : null
+		(!classicNavigation || panelVisible) && activeTab?.kind === 'chat' && activeTab.id !== mainChatTabId
+			? (activeTab.chatId ?? null)
+			: null
 	);
 	onDestroy(() => activeChatTabId.set(null));
 	// Tab-opening handlers mutate tabs indirectly, so derive visibility and placement after them.
-	$: renderedTabs = fullWidth ? tabs : setMainChatTab(tabs, false);
+	$: renderedTabs = fullWidth || classicNavigation ? displayedTabs : setMainChatTab(tabs, false);
 	$: layoutRects = fullWidth
 		? getLayoutRects(renderedTabs.layout)
 		: {
@@ -2168,7 +2176,7 @@
 		fullWidth &&
 		(visibleTabIds.has(mainChatTabId) ||
 			(viewState.status === 'idle' && !isFolderSessionId(panelChatId)));
-	$: if (isMounted && viewReady && !chatLoading) {
+	$: if (!classicNavigation && isMounted && viewReady && !chatLoading) {
 		const active = tabs.tabs.find((tab) => tab.id === tabs.activeId);
 		const main = active?.id === mainChatTabId || (active?.kind === 'chat' && isSavedChatId(chatId));
 		const href =
@@ -2418,7 +2426,7 @@
 				></div>
 			</div>
 		{/each}
-		{#each (viewReady ? tabs.tabs : []).filter((tab) => tab.id !== mainChatTabId && (tab.kind !== 'chat' || !mainTabFolder || seenTabIds.has(tab.id))) as tab (tab.kind === 'page' ? tab.id : `${viewEntry?.instanceId}:${tab.id}`)}
+		{#each (viewReady ? displayedTabs.tabs : []).filter((tab) => tab.id !== mainChatTabId && (tab.kind !== 'chat' || !mainTabFolder || seenTabIds.has(tab.id))) as tab (tab.kind === 'page' ? tab.id : `${viewEntry?.instanceId}:${tab.id}`)}
 			{@const chatView = viewEntry!}
 			{@const target =
 				isMounted && $config && $user && $settings && $machines !== null
@@ -2519,7 +2527,7 @@
 				{:else if tab.kind === 'chat'}
 					<ChatTab
 						bind:this={chatViews[tab.id]}
-						tabActive={tab.id === tabs.activeId}
+						tabActive={tab.id === activeTabId && (!classicNavigation || panelVisible)}
 						bind:streaming={chatStreamingStates[tab.id]}
 						bind:tabTitleEditor={chatTitleEditors[tab.id]}
 						bind:tabActions={chatTabActions[tab.id]}
@@ -3075,7 +3083,7 @@
 				{@render chatTabBarActions[group.activeId]?.()}
 			</div>
 		{/if}
-		{#if !fullWidth && (!isLargeScreen || group.id === tabs.groups[0].id)}
+		{#if !fullWidth && (classicNavigation || !isLargeScreen || group.id === tabs.groups[0].id)}
 			<button
 				type="button"
 				class="flex items-center justify-center w-7 h-7 rounded-lg text-base-400 hover:text-base-600 dark:hover:text-base-300 transition-colors duration-100 shrink-0"
@@ -3086,7 +3094,7 @@
 	</div>
 {/snippet}
 
-{#if !isLargeScreen}
+{#if !fullWidth}
 	<MobileSwipePanel
 		open={!!$showTabs}
 		enabled={$mobile}

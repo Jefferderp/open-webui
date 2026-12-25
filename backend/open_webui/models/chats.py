@@ -467,6 +467,58 @@ class ChatStatsExport(BaseModel):
 
 
 class ChatTable:
+    async def get_sidebar_activity(self, user_id: str, ids: list[str], db: AsyncSession) -> dict:
+        # Match the composer's current branch. Both probes use existing indexes;
+        # don't fetch histories, generated output or prompts for sidebar rows.
+        queued = (
+            select(func.count())
+            .select_from(ChatMessage)
+            .where(
+                ChatMessage.chat_id == Chat.id,
+                ChatMessage.parent_id == Chat.current_message_id,
+                ChatMessage.role == 'user',
+                ChatMessage.meta['status'].as_string() == 'pending',
+                ChatMessage.meta['internal'].as_boolean().is_not(True),
+            )
+            .correlate(Chat)
+            .scalar_subquery()
+        )
+        rows = await db.execute(
+            select(
+                Chat.id,
+                Chat.current_message_id,
+                queued,
+                ChatMessage.done,
+                ChatMessage.error,
+                ChatMessage.usage['incomplete'].as_boolean(),
+                ChatMessage.meta['response_started_at'].as_string(),
+                ChatMessage.created_at,
+            )
+            .join(
+                ChatMessage,
+                and_(ChatMessage.chat_id == Chat.id, ChatMessage.id == Chat.id + '-' + Chat.current_message_id),
+            )
+            .where(Chat.user_id == user_id, Chat.id.in_(ids), ChatMessage.role == 'assistant')
+        )
+        activity = {}
+        for chat_id, message_id, count, done, error, incomplete, started, created in rows:
+            status = 'completed' if done else 'unfinished' if done is False else None
+            if error:
+                status = 'failed'
+            elif incomplete:
+                status = 'interrupted'
+            try:
+                started = float(started)
+            except (ValueError, TypeError, OverflowError):
+                started = created
+            activity[chat_id] = {
+                'message_id': message_id,
+                'queued': count,
+                'started': started if started and 0 < started < 1e14 else created,
+                'status': status,
+            }
+        return activity
+
     @asynccontextmanager
     async def _chat_transaction(self, id: str):
         # Own the transaction; callers may already have a read session.
@@ -965,6 +1017,9 @@ class ChatTable:
 
                 updated = self._clean_null_bytes(updated)
                 chat_item.chat = self._without_history(updated)
+                if 'title' in chat:
+                    # An explicit rename (even to the same text) revokes in-flight auto titles.
+                    self._clear_auto_title(chat_item)
                 chat_item.title = updated.get('title', 'New Chat')
                 if 'history' in chat:
                     chat_item.current_message_id = self.get_current_message_id(updated)
@@ -1095,8 +1150,24 @@ class ChatTable:
             await session.commit()
             return result.rowcount or 0
 
+    @staticmethod
+    def _clear_auto_title(chat):
+        if 'auto_title' in (chat.meta or {}):
+            chat.meta = {key: value for key, value in chat.meta.items() if key != 'auto_title'}
+
+    async def claim_auto_title(self, id: str, prompt: str, reply: str, stage: str) -> bool:
+        # No lock across inference. Claim each stage once, including across workers.
+        async with self._chat_transaction(id) as (_, chat):
+            state = (chat.meta or {}).get('auto_title') if chat else None
+            if not state or chat.title != state['expected']:
+                return False
+            if prompt != state['prompt'] or reply not in state['replies'] or state.get(stage):
+                return False
+            chat.meta = {**chat.meta, 'auto_title': {**state, stage: True}}
+            return True
+
     async def update_chat_title_by_id(
-        self, id: str, title: str, *, expected_title: str | None = None
+        self, id: str, title: str, *, expected_title: str | None = None, auto_stage: str | None = None
     ) -> ChatModel | None:
         try:
             async with self._chat_transaction(id) as (session, chat_item):
@@ -1105,6 +1176,16 @@ class ChatTable:
                 if expected_title is not None and chat_item.title != expected_title:
                     return None
                 clean_title = self._clean_null_bytes(title)
+                if auto_stage:
+                    state = (chat_item.meta or {}).get('auto_title')
+                    if not state or not state.get(auto_stage) or chat_item.title != state['expected']:
+                        return None
+                    if auto_stage == 'initial':
+                        chat_item.meta = {**chat_item.meta, 'auto_title': {**state, 'expected': clean_title}}
+                    else:
+                        self._clear_auto_title(chat_item)
+                else:
+                    self._clear_auto_title(chat_item)
                 chat_item.title = clean_title
                 chat_item.chat = {**(chat_item.chat or {}), 'title': clean_title}
 
@@ -1151,7 +1232,7 @@ class ChatTable:
         return {**(existing_history or {}), **(incoming_history or {}), 'messages': merged, 'currentId': current_id}
 
     @staticmethod
-    def delete_message_from_history(history: dict, message_id: str) -> set[str]:
+    def delete_message_from_history(history: dict, message_id: str, preserve_queue: bool = True) -> set[str]:
         messages = history.get('messages') or {}
         message = messages.get(message_id)
         if not isinstance(message, dict):
@@ -1179,7 +1260,7 @@ class ChatTable:
             messages.pop(deleted_id, None)
 
         # Deleting a queued draft must not select another pending sibling as the active branch.
-        if (message.get('meta') or {}).get('status') == 'pending' and history.get('currentId') in messages:
+        if preserve_queue and (message.get('meta') or {}).get('status') == 'pending' and history.get('currentId') in messages:
             return deleted_ids
 
         current_id = parent_id
@@ -1215,7 +1296,7 @@ class ChatTable:
                         'meta': {
                             **{
                                 key: existing_meta[key]
-                                for key in ('voice', 'run_id', 'response_started_at', 'response_ended_at')
+                                for key in ('voice', 'run_id', 'response_started_at', 'response_ended_at', 'queue_paused', 'queue_error_acknowledged')
                                 if key in existing_meta
                             },
                             **incoming_meta,
@@ -1417,7 +1498,9 @@ class ChatTable:
         except Exception:
             return None
 
-    async def delete_message_from_chat_by_id_and_message_id(self, id: str, message_id: str) -> ChatModel | None:
+    async def delete_message_from_chat_by_id_and_message_id(
+        self, id: str, message_id: str, *, preserve_queue: bool = True
+    ) -> ChatModel | None:
         try:
             async with self._chat_transaction(id) as (session, chat_item):
                 if chat_item is None:
@@ -1434,7 +1517,7 @@ class ChatTable:
 
                 history = chat.get('history', {})
                 parent_id = ((history.get('messages') or {}).get(message_id) or {}).get('parentId')
-                deleted_ids = self.delete_message_from_history(history, message_id)
+                deleted_ids = self.delete_message_from_history(history, message_id, preserve_queue)
                 await ChatMessages.delete_message_ids_by_chat_id(id, deleted_ids, db=session)
                 if not deleted_ids:
                     chat_item.current_message_id = self.get_current_message_id(chat)

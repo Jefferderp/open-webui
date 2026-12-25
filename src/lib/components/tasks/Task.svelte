@@ -6,6 +6,7 @@
 	import { toast } from 'svelte-sonner';
 	import { page } from '$app/stores';
 	import { WEBUI_NAME, chatTabRequest, selectedFolder, settings, socket, user } from '$lib/stores';
+	import { startChat } from '$lib/components/chat/Tabs/navigation';
 	import { getPageContext } from '$lib/utils/page';
 	import {
 		deleteTaskById,
@@ -136,6 +137,7 @@
 		const prompt = [`#${task.number} ${task.title}`, task.description ?? '']
 			.filter(Boolean)
 			.join('\n\n');
+		if ($settings?.fork?.classicNavigation !== false) return startChat(folderId, { prompt, taskId });
 		if ($selectedFolder?.id !== folderId) await goto(`/folders/${folderId}`);
 		if ($page.params.folderId === folderId || $selectedFolder?.id === folderId)
 			chatTabRequest.set({ folderId, draft: { prompt, taskId } });

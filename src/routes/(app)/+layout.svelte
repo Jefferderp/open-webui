@@ -76,7 +76,8 @@
 		'/(app)/folders/[folderId]',
 		'/(app)/teams/[id]'
 	].includes($page.route.id ?? '');
-	$: usePageTabs = !routeHasTabs && !!pageTabKey($page.url);
+	$: usePageTabs =
+		$settings?.fork?.classicNavigation === false && !routeHasTabs && !!pageTabKey($page.url);
 
 	let version;
 	let handledSettingsUrl = '';
@@ -574,7 +575,7 @@
 			{#if !['user', 'admin'].includes($user?.role)}
 				<AccountPending />
 			{:else}
-				<Sidebar />
+				<Sidebar activityEnabled={loaded && $settings?.fork?.sidebarActivity !== false} />
 
 				{#if loaded}
 					<main class="contents" inert={$mobile && $showSidebar}>

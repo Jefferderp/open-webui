@@ -1298,7 +1298,9 @@
 		);
 		// Arriving with a prompt (a task's New chat) keeps a page that shows the message box.
 		const prompted =
-			!!$page.url.searchParams.get('q') && !['overview', 'chats'].includes(saved ?? '');
+			(!!$page.url.searchParams.get('q') ||
+				($settings?.fork?.classicNavigation !== false && $page.url.searchParams.has('new-chat'))) &&
+			!['overview', 'chats'].includes(saved ?? '');
 		if (saved && !prompted) showSection(saved, false);
 	}
 

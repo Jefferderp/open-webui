@@ -31,6 +31,26 @@ Run after those checks, in the existing environment. The version guard intention
 
 Restart with the original service command. Hard-refresh the UI on each client. Check login, old chats, files, models and settings before resuming normal use. If you see the first-run setup page, stop immediately and check paths and environment; do not create another admin.
 
+## Upgrading to Fork Settings (0.14.3+queue.2)
+
+The 0.13.5 commands above are for the older queue-only release. For the new features, use the backup and shutdown steps above. Test on a **copy** before crossing upstream versions: 0.14.3 can migrate your database. Use Python supported by the target version and allow dependency upgrades.
+
+```bash
+(
+  set -euo pipefail
+  cd "$(mktemp -d)"
+  base=https://github.com/Jefferderp/open-webui/releases/download/v0.14.3-queue.2
+  wheel=open_webui-0.14.3+queue.2-py3-none-any.whl
+  curl -fLsS --retry 3 "$base/SHA256SUMS" -o SHA256SUMS
+  curl -fLsS --retry 3 "$base/${wheel/+/%2B}" -o "$wheel"
+  sha256sum --check SHA256SUMS
+  python -m pip install --upgrade "./$wheel"
+  python -m pip check
+)
+```
+
+Restart and hard-refresh every browser. Visit **Settings → Fork Settings**. Check draft storage preferences before composing sensitive messages. To return to stock **0.14.3** from this same base, first clear or copy drafts and drain queues. Stop all workers and back up data, then run `python -m pip install --force-reinstall --no-deps 'open-webui==0.14.3'`. Restore the entire previous snapshot and environment instead when rolling back across upstream versions.
+
 ## Verify the queue
 
 Enable message queuing in settings. In a saved chat you own, start a long reply. Press Escape in the composer; the reply should continue. Queue `first` and `second` separately, then open the same account and chat in another browser and close the first. Expect separate replies in order, including after closing and reopening both windows. The explicit Stop button still stops generation. Pending messages are stored with chat history; treat them as chat data for privacy and backups. Temporary chats and pre-save drafts are not durable. Finish uploads before queuing. Machine attachments still require the machine to be available. This is not a restart recovery worker for interrupted inference.

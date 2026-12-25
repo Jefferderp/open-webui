@@ -29,6 +29,7 @@
 	import Activity from './Activity.svelte';
 	import Tooltip from '$lib/components/common/Tooltip.svelte';
 	import EyeSlash from '$lib/components/icons/EyeSlash.svelte';
+	import type { ServerQueue, QueueUpdate } from './queueControls';
 	import MessageInput from './MessageInput.svelte';
 	import HomeMenu from './Placeholder/HomeMenu.svelte';
 	import HomeWidgets from './Placeholder/HomeWidgets.svelte';
@@ -94,6 +95,8 @@
 	export let onChange = (e) => {};
 	export let onWebSearchToggle: Function = () => {};
 	export let messageQueue: { id: string; prompt: string; files: any[] }[] = [];
+	export let managedQueue: ServerQueue | null = null;
+	export let onQueueUpdate: QueueUpdate = async () => false;
 	export let onQueueSendNow: (id: string) => void = () => {};
 	export let onQueueEdit: (id: string) => void = () => {};
 	export let onQueueDelete: (id: string) => void = () => {};
@@ -216,6 +219,8 @@
 		{onUpload}
 		{onUpdate}
 		{messageQueue}
+		{managedQueue}
+		{onQueueUpdate}
 		{onQueueSendNow}
 		{onQueueEdit}
 		{onQueueDelete}

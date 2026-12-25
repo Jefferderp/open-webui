@@ -14,7 +14,7 @@
 	export let id: string;
 	export let content: string;
 	export let files: any[] = [];
-	export let onSendNow: (id: string) => void;
+	export let onSendNow: ((id: string) => void) | undefined = undefined;
 	export let onEdit: ((id: string) => void) | undefined;
 	export let onDelete: (id: string) => void;
 	export let sending = false;
@@ -98,34 +98,36 @@
 	<!-- Actions -->
 	<div class="flex items-center gap-1 shrink-0">
 		<!-- Send immediately -->
-		<Tooltip content={sendLabel}>
-			<button
-				type="button"
-				class="p-1 text-base-400 transition-colors {sendDisabled
-					? 'opacity-40 cursor-not-allowed'
-					: 'hover:text-base-700 dark:text-base-500 dark:hover:text-base-300'}"
-				disabled={sendDisabled}
-				on:click={() => {
-					if (!sendDisabled) onSendNow(id);
-				}}
-				aria-label={sendLabel}
-			>
-				<svg
-					xmlns="http://www.w3.org/2000/svg"
-					fill="none"
-					viewBox="0 0 24 24"
-					stroke-width="1.5"
-					stroke="currentColor"
-					class="size-3.5"
+		{#if onSendNow}
+			<Tooltip content={sendLabel}>
+				<button
+					type="button"
+					class="p-1 text-base-400 transition-colors {sendDisabled
+						? 'opacity-40 cursor-not-allowed'
+						: 'hover:text-base-700 dark:text-base-500 dark:hover:text-base-300'}"
+					disabled={sendDisabled}
+					on:click={() => {
+						if (!sendDisabled) onSendNow?.(id);
+					}}
+					aria-label={sendLabel}
 				>
-					<path
-						stroke-linecap="round"
-						stroke-linejoin="round"
-						d="M4.5 10.5 12 3m0 0 7.5 7.5M12 3v18"
-					/>
-				</svg>
-			</button>
-		</Tooltip>
+					<svg
+						xmlns="http://www.w3.org/2000/svg"
+						fill="none"
+						viewBox="0 0 24 24"
+						stroke-width="1.5"
+						stroke="currentColor"
+						class="size-3.5"
+					>
+						<path
+							stroke-linecap="round"
+							stroke-linejoin="round"
+							d="M4.5 10.5 12 3m0 0 7.5 7.5M12 3v18"
+						/>
+					</svg>
+				</button>
+			</Tooltip>
+		{/if}
 
 		<!-- Edit -->
 		<Tooltip content={$i18n.t('Edit')}>

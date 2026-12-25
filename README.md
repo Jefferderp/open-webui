@@ -3,7 +3,13 @@
 > [!WARNING]
 > **No support, security updates or upstream sync promised.** This is a personal fork, not an official release. For a maintained installation use [upstream Open WebUI](https://github.com/open-webui/open-webui).
 
-Escape no longer stops chat generation. The Stop button remains. Saved personal chats queue messages on the server, one per turn in submission order, even with the browser closed. No new database tables.
+**Settings → Fork Settings** (`/settings/fork`) contains the per-account overrides. Each defaults on. Turn any off to use the corresponding upstream behavior. Hard-refresh other open clients after changes.
+
+- Classic navigation, Pin/Unpin from the current chat menu, and Escape protection. The Stop button still works.
+- Titles from the first prompt and again from the completed first turn. The second pass adds a model call when automatic titles are enabled.
+- Sequential queues in saved personal chats: one message per turn, including after the browser closes. Reorder, edit, clear, pause, resume or stop and pause. Leave upstream message queuing enabled. Resolve pending approvals before resuming. Drain or clear paused queues before switching modes: upstream can combine prompts and interrupt a running agent.
+- Server-synced unsent drafts for New Chat and saved personal chats: the server now receives text **before you press Send**. Only completed, account-owned uploads sync; local files, inline images, temporary chats, and embedded composers do not. Disable before typing if you prefer browser-only drafts. Turning sync off does not erase existing saved drafts.
+- Live sidebar activity with elapsed time, queue counts, unread and failure indicators, plus an active filter.
 
 **[Install from pip or roll back](MIGRATION.md)** · [Wheel releases](https://github.com/Jefferderp/open-webui/releases) · [Builds](https://github.com/Jefferderp/open-webui/actions/workflows/queue-release.yml)
 

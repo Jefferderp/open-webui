@@ -40,6 +40,9 @@
 	import Download from '$lib/components/icons/Download.svelte';
 	import EditPencilIcon from '$lib/components/layout/Sidebar/icons/EditPencil.svelte';
 	import MoveIcon from '$lib/components/layout/Sidebar/icons/Move.svelte';
+	import PinIcon from '../Sidebar/icons/Pin.svelte';
+	import PinSlashIcon from '../Sidebar/icons/PinSlash.svelte';
+	import { openChatPin } from '../chatPin';
 
 	const i18n = getContext('i18n');
 	setContext('exporting', true);
@@ -68,6 +71,9 @@
 
 	let showFullMessages = false;
 	let show = false;
+	$: pinChatId = chat?.id;
+	$: pinEnabled = $settings?.fork?.chatPin !== false;
+	$: pin = show ? openChatPin(pinChatId, pinEnabled, readOnly, isTemporary) : null;
 	let dropdown: Dropdown;
 
 	const getChatAsText = async () => {
@@ -320,6 +326,27 @@
 
 			{#if !readOnly && !isTemporary && chat?.id}
 				<hr class="border-base-50/30 dark:border-base-800/30 mx-1 my-0.5" />
+
+				{#if pin}
+					{#await pin.pinned then pinned}
+						<button
+							role="menuitem"
+							draggable="false"
+							class="flex h-[1.6875rem] w-full items-center gap-2 rounded-xl px-2 text-[0.8125rem] cursor-pointer select-none hover:bg-base-50/40 dark:hover:bg-base-800/40"
+							on:click={() => pin?.toggle().catch((error) => toast.error(`${error}`))}
+						>
+							{#if pinned}
+								<PinSlashIcon className="size-3.5" strokeWidth="1.5" />
+								{$i18n.t('Unpin')}
+							{:else}
+								<PinIcon className="size-3.5" strokeWidth="1.5" />
+								{$i18n.t('Pin')}
+							{/if}
+						</button>
+					{:catch}
+						<!-- Don't offer a toggle when its current state is unknown. -->
+					{/await}
+				{/if}
 
 				{#if chat?.folder_id || ownFolders.length > 0}
 					<DropdownSub contentClass="select-none z-50" maxWidth={200}>

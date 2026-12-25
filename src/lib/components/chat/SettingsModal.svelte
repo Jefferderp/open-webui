@@ -136,6 +136,7 @@
 	// $i18n.t('Preferences')
 	$: personalSettingGroups = {
 		general: $i18n.t('Personal'),
+		fork: $i18n.t('Personal'),
 		audio: $i18n.t('Personal'),
 		shortcuts: $i18n.t('Personal'),
 		account: $i18n.t('Personal'),
@@ -227,6 +228,13 @@
 				// $i18n.t('settings.personal.interface.title')
 				'settings.personal.interface.'
 			]
+		},
+		{
+			id: 'fork',
+			titleKey: 'Fork Settings',
+			title: 'Fork Settings',
+			searchPrefixes: [],
+			searchKeys: ['Classic navigation', 'Tabs', 'Pin', 'Escape', 'Queue', 'Titles', 'Drafts', 'Sidebar activity']
 		},
 		{
 			id: 'shortcuts',
@@ -944,6 +952,17 @@
 									<AdjustmentsHorizontalOutline className="size-3.5" strokeWidth="2" />
 									<span>{$i18n.t('settings.personal.general.title')}</span>
 								</button>
+							{:else if tabId === 'fork'}
+								<button
+									role="tab"
+									aria-controls="tab-fork"
+									aria-selected={selectedTab === 'fork'}
+									class={tabButtonClass(selectedTab === 'fork')}
+									on:click={() => selectTab('fork')}
+								>
+									<AdjustmentsHorizontalOutline className="size-3.5" strokeWidth="2" />
+									<span>Fork Settings</span>
+								</button>
 							{:else if tabId === 'notifications'}
 								<button
 									role="tab"
@@ -1241,6 +1260,10 @@
 							toast.success($i18n.t('Settings saved successfully!'));
 						}}
 					/>
+				{/await}
+			{:else if selectedTab === 'fork'}
+				{#await import('./Settings/Fork.svelte') then { default: Fork }}
+					<Fork {saveSettings} />
 				{/await}
 			{:else if selectedTab === 'notifications'}
 				{#await import('./Settings/Notifications.svelte') then { default: Notifications }}

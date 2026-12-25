@@ -15,9 +15,12 @@
 	import { getAccessToken } from '$lib/stores/session';
 	import FolderTaskCount from '$lib/components/tasks/FolderTaskCount.svelte';
 	import { getContext, createEventDispatcher, onMount, onDestroy, tick } from 'svelte';
+	import { filterChats, sidebarActivityKey } from '$lib/stores/sidebarActivity';
+	const insights = getContext(sidebarActivityKey);
 
 	const i18n = getContext('i18n');
 	const appLayout = getContext('appLayout');
+	import { startChat } from '$lib/components/chat/Tabs/navigation';
 	const dispatch = createEventDispatcher();
 
 	import DOMPurify from 'dompurify';
@@ -661,6 +664,9 @@
 
 	/** @type {import('$lib/stores/folderStates').FolderChat[] | null} */
 	let chats = null;
+	$: if ($insights.enabled) insights.watch(`folder:${folderId}`, open ? chats : null);
+	onDestroy(() => insights.watch(`folder:${folderId}`, null));
+	$: visibleChats = chats && filterChats($insights, chats);
 	let chatsPage = 1;
 	let hasMoreChats = false;
 	let chatsLoading = false;
@@ -1086,6 +1092,10 @@
 						{folderId}
 						readOnly={!isWritable}
 						onNewChat={async () => {
+							if ($settings?.fork?.classicNavigation !== false) {
+								if ($mobile) showSidebar.set(false);
+								return startChat(folderId);
+							}
 							if ($selectedFolder?.id !== folderId) await openFolderHandler();
 							if ($page.params.folderId === folderId || $selectedFolder?.id === folderId)
 								chatTabRequest.set({ folderId });
@@ -1189,15 +1199,15 @@
 						</div>
 					{/if}
 
-					{#if chats !== null && chats.length === 0 && !chatsLoading}
+					{#if visibleChats !== null && visibleChats.length === 0 && !chatsLoading}
 						<div class="px-2 py-0.5 text-[0.6875rem] text-base-400 dark:text-base-600">
 							{$i18n.t('No chats')}
 						</div>
 					{/if}
 
-					{#if (chats ?? []).length > 0}
+					{#if (visibleChats ?? []).length > 0}
 						<div role="list">
-							{#each chats ?? [] as chat (chat.id)}
+							{#each visibleChats ?? [] as chat (chat.id)}
 								<div role="listitem">
 									<ChatItem
 										id={chat.id}

@@ -2,6 +2,8 @@
 	import { getAccessToken } from '$lib/stores/session';
 	import type i18nType from '$lib/i18n';
 	import { getContext } from 'svelte';
+	import { filterPins, sidebarActivityKey, type SidebarActivity } from '$lib/stores/sidebarActivity';
+	const insights = getContext<SidebarActivity>(sidebarActivityKey);
 
 	import { chatId, mobile, showSidebar } from '$lib/stores';
 	import { movePin, pinnedItems, togglePin, type PinnedItem } from '$lib/stores/pins';
@@ -75,7 +77,7 @@
 </script>
 
 <div class="mt-0.5 pb-1.5 text-base-700 dark:text-base-300" role="list">
-	{#each $pinnedItems as item (`${item.type}-${item.id}`)}
+	{#each filterPins($insights, $pinnedItems) as item (`${item.type}-${item.id}`)}
 		<!-- A chat row handles its own drag and stops the event, so the list listens on the way down. -->
 		<div
 			class="relative"

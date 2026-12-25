@@ -883,6 +883,10 @@ class UsersTable:
                 for key, value in ui_settings.items():
                     if value is None:
                         current_ui_settings.pop(key, None)
+                    elif key == 'fork' and isinstance(value, dict):
+                        # Merge one switch, never replace unrelated opt-outs from a stale client.
+                        previous = current_ui_settings.get(key)
+                        current_ui_settings[key] = {**(previous if isinstance(previous, dict) else {}), **value}
                     else:
                         current_ui_settings[key] = value
                 user_settings['ui'] = current_ui_settings
@@ -934,7 +938,7 @@ class UsersTable:
             await delete_user_notifications(id, db=session)
             from open_webui.models.chat_views import ChatViewState
 
-            await session.execute(delete(ChatViewState).where(ChatViewState.user_id == id))
+            await session.execute(delete(ChatViewState).where(ChatViewState.user_id.in_([id, f'draft:{id}'])))
             from open_webui.models.folder_views import FolderViewState
 
             await session.execute(delete(FolderViewState).where(FolderViewState.user_id == id))

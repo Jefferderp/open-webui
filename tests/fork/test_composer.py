@@ -13,9 +13,10 @@ class ComposerTests(unittest.TestCase):
 
     def test_no_composer_batching(self):
         source = Path('src/lib/components/chat/Chat.svelte').read_text()
-        self.assertFalse('combinedPrompt' in source)
+        self.assertIn('if (enhancedQueue || embedded || boundary === 0)', source)
 
     def test_escape_does_not_stop_generation(self):
         source = Path('src/lib/components/chat/MessageInput.svelte').read_text()
         self.assertFalse(re.search(r"key === 'Escape'\)\s*\{\s*stopResponse", source))
+        self.assertIn("e.key === 'Escape' && $settings?.fork?.ignoreEscape === false", source)
         self.assertIn('stopResponse();', source)  # The Stop button still works.

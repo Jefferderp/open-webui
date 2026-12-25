@@ -11,14 +11,10 @@
 	import DropdownSub from '$lib/components/common/DropdownSub.svelte';
 	import Tooltip from '$lib/components/common/Tooltip.svelte';
 	import Tags from '$lib/components/chat/Tags.svelte';
-	import {
-		getChatById,
-		getChatPinnedStatusById,
-		toggleChatPinnedStatusById
-	} from '$lib/apis/chats';
+	import { getChatById, getChatPinnedStatusById } from '$lib/apis/chats';
 	import { chats, config, folders, settings, theme, user, visibleControls } from '$lib/stores';
 	import type { FolderDetails } from '$lib/stores/folderStates';
-	import { movePin } from '$lib/stores/pins';
+	import { toggleChatPin } from '../chatPin';
 	import { createMessagesList, removeAllDetails } from '$lib/utils';
 	import { saveChatPdf, saveTextPdf } from '$lib/utils/pdf';
 	import { getOutputText } from '$lib/components/chat/Messages/structuredOutput';
@@ -66,11 +62,7 @@
 		folder_id: string | null;
 	}) => void | Promise<void> = () => {};
 
-	const pinHandler = async () => {
-		const chat = await toggleChatPinnedStatusById(getAccessToken(), chatId);
-		if (chat.pinned) await movePin(getAccessToken(), chatId);
-		await onPinChange(chat);
-	};
+	const pinHandler = () => toggleChatPin(chatId, onPinChange);
 
 	const checkPinned = async () => {
 		pinned = await getChatPinnedStatusById(getAccessToken(), chatId);

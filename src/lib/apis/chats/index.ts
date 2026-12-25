@@ -202,6 +202,20 @@ export const importChats = async (token: string, chats: object[]) => {
 	return res;
 };
 
+export const getSidebarActivity = async (token: string, ids: string[], signal: AbortSignal) => {
+	const response = await fetch(`${WEBUI_API_BASE_URL}/chats/sidebar/activity`, {
+		method: 'POST',
+		headers: {
+			'Content-Type': 'application/json',
+			...(token && { authorization: `Bearer ${token}` })
+		},
+		body: JSON.stringify({ ids }),
+		signal
+	});
+	if (!response.ok) throw new Error(response.statusText);
+	return response.json();
+};
+
 export const getChatList = async (
 	token: string = '',
 	page: number | null = null,

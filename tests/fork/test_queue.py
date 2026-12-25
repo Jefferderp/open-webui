@@ -43,6 +43,102 @@ class QueueTest(unittest.IsolatedAsyncioTestCase):
             'id': key, 'parentId': 'r', 'content': key, 'files': [{'id': key, 'type': 'doc'}],
         }, 'r')
 
+    async def manage(self, action, ids, **kwargs):
+        from open_webui.utils.fork_queue import QueueChange, change_queue
+
+        change = QueueChange(action=action, parent_id='r', ids=ids, **kwargs)
+        return await change_queue(self.request, self.chat, change, self.user)
+
+    async def finish(self, **fields):
+        await ChatMessages.upsert_message('r', self.chat, self.user.id, {'done': True, **fields})
+        await queue.process_pending_internal_messages(
+            self.request, self.chat, self.user.id, {'model_id': 'test'}, reply_id='r'
+        )
+
+    async def test_manage_queue(self):
+        for key in ['a', 'b']:
+            await self.enqueue(key)
+        await self.manage('reorder', ['a', 'b'], order=['b', 'a'])
+        await self.manage('edit', ['b', 'a'], message_id='b', expected_content='b', content='edited')
+        from fastapi import HTTPException
+        with self.assertRaises(HTTPException) as stale:
+            await self.manage('edit', ['b', 'a'], message_id='b', expected_content='b', content='stale')
+        self.assertEqual(stale.exception.status_code, 409)
+        self.assertTrue((await self.manage('pause', ['b', 'a']))['paused'])
+        await self.finish()
+        self.handler.assert_not_awaited()
+        self.assertFalse((await self.manage('resume', ['b', 'a']))['paused'])
+        self.handler.assert_awaited_once()
+        sent = self.handler.await_args.args[1]['user_message']
+        self.assertEqual(sent['content'], 'edited')
+        self.assertEqual(sent['files'][0]['id'], 'b')
+
+    async def test_error_pauses_until_explicit_resume(self):
+        await self.enqueue('a')
+        self.emit.reset_mock()
+        await self.finish(error={'content': 'failed'})
+        self.emit.assert_awaited_once()
+        self.handler.assert_not_awaited()
+        rows = await ChatMessages.get_messages_map_by_chat_id(self.chat)
+        self.assertTrue(rows['r']['meta']['queue_paused'])
+        await self.manage('resume', ['a'])
+        self.handler.assert_awaited_once()
+
+    async def test_failed_launch_does_not_drain_rest(self):
+        await self.enqueue('a')
+        await self.enqueue('b')
+        self.handler.side_effect = RuntimeError('offline')
+        with self.assertRaises(RuntimeError):
+            await self.finish()
+        rows = await ChatMessages.get_messages_map_by_chat_id(self.chat)
+        failed = rows[rows['b']['parentId']]
+        self.assertTrue(failed['done'])
+        self.assertTrue(failed['error'])
+        self.assertTrue(failed['meta']['queue_paused'])
+        self.assertEqual(rows['b']['meta']['status'], 'pending')
+
+    async def test_intervention_blocks_queue(self):
+        await self.enqueue('a')
+        await self.finish(output=[{'type': 'function_call', 'status': 'requires_approval', 'call_id': 'tool'}])
+        self.handler.assert_not_awaited()
+        await self.manage('resume', ['a'])
+        self.handler.assert_not_awaited()
+
+    async def test_stale_disabled_and_nonowner_cannot_clear(self):
+        from fastapi import HTTPException
+
+        await self.enqueue('a')
+        with self.assertRaises(HTTPException) as stale:
+            await self.manage('clear', [])
+        self.assertEqual(stale.exception.status_code, 409)
+        self.user.id = 'other'
+        with self.assertRaises(HTTPException):
+            await self.manage('clear', ['a'])
+        self.user.id = 'owner'
+        self.user.settings = NS(ui={'fork': {'enhancedQueue': False}})
+        with self.assertRaises(HTTPException):
+            await self.manage('clear', ['a'])
+        self.user.settings = None
+        await self.manage('clear', ['a'])
+        rows = await ChatMessages.get_messages_map_by_chat_id(self.chat)
+        self.assertEqual(list(rows), ['r'])
+        self.assertEqual(rows['r']['childrenIds'], [])
+
+    async def test_upstream_queue(self):
+        self.user.settings = NS(ui={'fork': {'enhancedQueue': False, 'sidebarActivity': False}})
+        for key in ['a', 'b']:
+            self.assertTrue(await self.enqueue(key))
+        self.emit.assert_not_awaited()
+        pending = await queue.get_queued_messages(self.chat, self.user.id, 'r')
+        self.assertEqual({m['id'] for m in pending}, {'a', 'b'})
+        self.assertEqual(pending[0]['meta'], {'status': 'pending'})
+        await ChatMessages.upsert_message('r', self.chat, self.user.id, {'done': True})
+        await queue.process_pending_internal_messages(
+            self.request, self.chat, self.user.id, {'model_id': 'test'}, reply_id='r'
+        )
+        form = self.handler.await_args.args[1]
+        self.assertEqual(set(form['user_message']['content'].split('\n\n')), {'a', 'b'})
+
     async def test_fifo_and_duplicate_completion(self):
         for key in ['z', 'a', 'b']:
             self.assertTrue(await self.enqueue(key))
