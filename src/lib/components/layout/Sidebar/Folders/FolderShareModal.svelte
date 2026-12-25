@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { getAccessToken } from '$lib/stores/session';
 	import type { Writable } from 'svelte/store';
 	import type { i18n as i18nType } from 'i18next';
 	import { getContext } from 'svelte';
@@ -9,7 +10,9 @@
 	import AccessControl from '$lib/components/workspace/common/AccessControl.svelte';
 	import XMark from '../icons/XMark.svelte';
 	import { updateFolderAccessById } from '$lib/apis/folders';
-	import { user } from '$lib/stores';
+	import { checkMachineAccess } from '$lib/apis/machines';
+	import { machines, user } from '$lib/stores';
+	import { machineIdOf } from '$lib/utils/machines';
 	import {
 		loadFolderDetails,
 		updateFolderDetails,
@@ -30,6 +33,25 @@
 	let loading = false;
 	let shareMode: 'continue' | null = null;
 
+	// Sharing a folder does not share the machine its directory is on.
+	$: machineId = machineIdOf(folder?.data) ?? folder?.machine_id;
+	$: machineName = ($machines ?? []).find(({ id }) => id === machineId)?.name || $i18n.t('Machine');
+	let withoutMachine = 0;
+	let accessCheck = 0;
+	const checkAccess = async (id: string | undefined, grants: AccessGrant[]) => {
+		const check = ++accessCheck;
+		const principals = grants.map(({ principal_type, principal_id }) => ({
+			principal_type,
+			principal_id
+		}));
+		const missing =
+			id && principals.length
+				? await checkMachineAccess(getAccessToken(), id, principals).catch(() => [])
+				: [];
+		if (check === accessCheck) withoutMachine = missing.length;
+	};
+	$: if (show) checkAccess(machineId, accessGrants);
+
 	// Fetch fresh folder data (with access_grants) when modal opens
 	$: if (show && folder?.id) {
 		loadAccessGrants();
@@ -38,7 +60,7 @@
 	const loadAccessGrants = async () => {
 		loading = true;
 		try {
-			const freshFolder = await loadFolderDetails(localStorage.token, folder.id, true);
+			const freshFolder = await loadFolderDetails(getAccessToken(), folder.id, true);
 			if (freshFolder) {
 				accessGrants = freshFolder.access_grants ?? [];
 				shareMode = freshFolder.data?.share_mode ?? null;
@@ -57,7 +79,7 @@
 		loading = true;
 		try {
 			const res = await updateFolderAccessById(
-				localStorage.token,
+				getAccessToken(),
 				folder.id,
 				accessGrants,
 				shareMode
@@ -65,7 +87,7 @@
 			if (res) {
 				updateFolderDetails(folder.id, res);
 				markFolderChatsDirty(folder.id);
-				await loadFolderDetails(localStorage.token, folder.id, true);
+				await loadFolderDetails(getAccessToken(), folder.id, true);
 				accessGrants = res.access_grants ?? accessGrants;
 				toast.success($i18n.t('Saved'));
 			}
@@ -119,7 +141,7 @@
 				<label class="flex w-full items-center justify-between mt-3 mb-1 text-xs">
 					<span>{$i18n.t('Sharing mode')}</span>
 					<select
-						class="bg-transparent text-xs outline-none pr-5"
+						class="bg-transparent text-xs outline-none pe-5"
 						bind:value={shareMode}
 						disabled={loading}
 						on:change={handleAccessChange}
@@ -129,6 +151,14 @@
 					</select>
 				</label>
 			</AccessControl>
+			{#if withoutMachine}
+				<p class="mt-2 text-xs text-base-500 dark:text-base-400">
+					{$i18n.t(
+						"Some people you've shared with can't use {{MACHINE}}. They'll see this folder's chats, not its files.",
+						{ MACHINE: machineName }
+					)}
+				</p>
+			{/if}
 		</div>
 	</div>
 </Modal>

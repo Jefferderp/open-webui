@@ -1,6 +1,7 @@
 <script lang="ts">
+	import { getAccessToken } from '$lib/stores/session';
 	import type { AppLayoutContext, MachineContext } from '$lib/types';
-	import type { GitStatus } from '$lib/apis/machines/git';
+	import { gitRequest, type GitStatus } from '$lib/apis/machines/git';
 	let fileGitStatuses: Record<string, GitStatus | null> = {};
 	let fileGitDiffModes: Record<string, 'unified' | 'split'> = {};
 	let fileGitHideWhitespace: Record<string, boolean> = {};
@@ -22,20 +23,33 @@
 	} from '$lib/stores/chatViewStates';
 	import { v4 as uuidv4 } from 'uuid';
 	import Sortable from 'sortablejs';
-	import { beforeNavigate } from '$app/navigation';
+	import { beforeNavigate, pushState } from '$app/navigation';
 	import { WEBUI_NAME } from '$lib/stores';
+	import dayjs from '$lib/dayjs';
+	import { createCanvas } from '$lib/apis/canvases';
+	import { createNoteHandler } from '$lib/components/notes/utils';
+	import { refreshFolderChatLists } from '$lib/stores/chatList';
 	import type Chat from './Chat.svelte';
+	import type { OpenMachinePath } from './Messages/machinePaths';
 	import { pageTabKey } from './Tabs/tabs';
 	import Page from './Tabs/Page.svelte';
 	let pageViews: Record<string, Page> = {};
-	let pendingPageTab: { href: string; label: string; inSplit?: boolean } | null = null;
+	let pendingPageTab: {
+		href: string;
+		label: string;
+		inSplit?: boolean;
+		replace?: boolean;
+	} | null = null;
 	import {
+		canUseCanvas,
+		canUseNotes,
 		config,
 		embed,
 		temporaryChat,
 		machines,
 		selectedFolder,
 		showTabs,
+		showSettings,
 		activeChatTabId,
 		chatTabRequest,
 		showSidebar,
@@ -54,7 +68,7 @@
 	import CommentsPanel, {
 		type CommentsRequest
 	} from '$lib/components/comments/CommentsPanel.svelte';
-	import { page } from '$app/stores';
+	import { navigating, page } from '$app/stores';
 
 	import {
 		createTabsState,
@@ -90,12 +104,17 @@
 	import DropdownMenu from '../common/DropdownMenu.svelte';
 	import Icon from './FileNav/Icon.svelte';
 	import Emoji from '$lib/components/common/Emoji.svelte';
+	import TeamIcon from '$lib/components/teams/TeamIcon.svelte';
 	import Annotation from '$lib/components/icons/Annotation.svelte';
 	import Map from '$lib/components/icons/Map.svelte';
 	import FolderIcon from '$lib/components/icons/Folder.svelte';
+	import ChevronRight from '$lib/components/icons/ChevronRight.svelte';
 	import HomeIcon from '$lib/components/icons/Home.svelte';
 	import HashtagIcon from '$lib/components/icons/Hashtag.svelte';
 	import NotesIcon from '$lib/components/layout/Sidebar/icons/Notes.svelte';
+	import TaskListIcon from '$lib/components/icons/TaskList.svelte';
+	import CanvasIcon from '$lib/components/icons/Canvas.svelte';
+	import CubeIcon from '$lib/components/icons/Cube.svelte';
 	import WorkspaceIcon from '$lib/components/layout/Sidebar/icons/Workspace.svelte';
 	import ClockIcon from '$lib/components/layout/Sidebar/icons/Clock.svelte';
 	import CalendarIcon from '$lib/components/layout/Sidebar/icons/Calendar.svelte';
@@ -114,7 +133,7 @@
 	import Drawer from '../common/Drawer.svelte';
 	import MobileSwipePanel from '../common/MobileSwipePanel.svelte';
 	import GitBar from './Tabs/GitBar.svelte';
-	import Artifacts from './Artifacts.svelte';
+	import Preview from './Preview.svelte';
 	import Embeds from './Tabs/Embeds.svelte';
 	import Database from '$lib/components/icons/Database.svelte';
 	import Knowledge from './Tabs/Knowledge.svelte';
@@ -132,6 +151,9 @@
 	import { getChatView } from '$lib/apis/chats/view';
 
 	const i18n = getContext<any>('i18n');
+	// Dynamic keys for i18next-parser.
+	// $i18n.t('Start new terminal')
+	// $i18n.t('Reopen browser')
 	const appLayout = getContext<AppLayoutContext | undefined>('appLayout');
 
 	export let chatHistory: any = { messages: {}, currentId: null };
@@ -142,7 +164,7 @@
 	export let folderId: string | null = null;
 	export let machineContext: MachineContext | null = null;
 	export let chatUser = null;
-	export let mainArtifacts: Readable<{ type: string; content: string }[]> = readable([]);
+	export let mainPreviews: Readable<{ type: string; content: string }[]> = readable([]);
 
 	export let bridge: import('$lib/utils/realtime').RealtimeCall | undefined = undefined;
 	export let callMode = 'current';
@@ -175,6 +197,16 @@
 		name: string;
 		icon?: string | null;
 		canEdit?: boolean;
+		/** The folder page's open section, when it isn't the Overview. */
+		section?: string | null;
+	} | null = null;
+	/** The team whose page fills the main tab. */
+	export let mainTabTeam: {
+		id: string;
+		name: string;
+		icon?: string | null;
+		/** The team page's open tab, when it isn't the Overview. */
+		section?: string | null;
 	} | null = null;
 	/** Double-clicking the folder tab renames the folder inline. */
 	export let onRenameFolder: ((folderId: string, name: string) => Promise<void>) | null = null;
@@ -196,13 +228,13 @@
 		if (name && name !== mainTabFolder.name) await onRenameFolder?.(mainTabFolder.id, name);
 	};
 	$: if (!mainTabFolder) isRenamingFolder = false;
-	$: mainTabTitle = mainTabFolder?.name ?? title;
+	$: mainTabTitle = mainTabFolder?.name ?? mainTabTeam?.name ?? title;
+	// A folder's section or a team's tab past Overview follows the name, like a breadcrumb.
+	$: mainTabSection = mainTabFolder?.section ?? mainTabTeam?.section ?? null;
+	$: mainTabLabel = mainTabSection ? `${mainTabTitle} › ${mainTabSection}` : mainTabTitle;
 	/** What the open tabs belong to: the folder on screen, or the chat. */
 	$: panelChatId = mainTabFolder && $user ? folderSessionId(mainTabFolder.id, $user.id) : chatId;
-	export let getEmbeddedDraft: (
-		text?: string,
-		files?: any[]
-	) => NonNullable<ComponentProps<Chat>['embeddedDraft']>;
+	export let getEmbeddedDraft: () => NonNullable<ComponentProps<Chat>['embeddedDraft']>;
 	$: if (
 		viewReady &&
 		!chatLoading &&
@@ -211,8 +243,20 @@
 		'folderId' in $chatTabRequest &&
 		$chatTabRequest.folderId === mainTabFolder?.id
 	) {
+		const { chatId: savedId, draft } = $chatTabRequest;
 		chatTabRequest.set(null);
-		if (mainTabFolder?.canEdit) openFeatureTab('chat');
+		if (savedId) {
+			// A chat in this folder opens among the folder's tabs, or shows the tab it already has.
+			const existing = tabs.tabs.find((tab) => tab.kind === 'chat' && tab.chatId === savedId);
+			openPanel({
+				id: existing?.id ?? uuidv4(),
+				kind: 'chat',
+				label: $i18n.t('Chat'),
+				chatId: savedId
+			});
+		} else if (mainTabFolder?.canEdit) {
+			openFeatureTab('chat', false, { ...getEmbeddedDraft(), ...draft });
+		}
 	}
 	export let mainChatHref = '/';
 	export let tabTitleEditor: import('svelte').Snippet | undefined = undefined;
@@ -230,7 +274,7 @@
 
 	let tabs = createTabsState();
 	const toPaneStyle = (rect: GroupRect, header = 0) =>
-		`position:absolute;left:${rect.left * 100}%;top:calc(100% * ${rect.top} + ${header}px * var(--app-text-scale, 1));width:${rect.width * 100}%;height:calc(100% * ${rect.height} - ${header}px * var(--app-text-scale, 1));`;
+		`position:absolute;inset-inline-start:${rect.left * 100}%;top:calc(100% * ${rect.top} + ${header}px * var(--app-text-scale, 1));width:${rect.width * 100}%;height:calc(100% * ${rect.height} - ${header}px * var(--app-text-scale, 1));`;
 	const focusGroup = (id: string, event?: Event) => {
 		// Tab clicks activate their own group.
 		if (event?.target instanceof Element && event.target.closest('[data-panel-tab]')) return;
@@ -245,23 +289,26 @@
 	let gitViews: Record<string, GitBar> = {};
 	let chatViews: Record<string, ChatTab> = {};
 	let chatTitleEditors: Record<string, import('svelte').Snippet | undefined> = {};
+	// A page tab's own buttons and rename field, as a chat's.
+	let pageTabActions: Record<string, import('svelte').Snippet | undefined> = {};
+	let pageTitleEditors: Record<string, import('svelte').Snippet | undefined> = {};
 	let chatTabActions: Record<string, import('svelte').Snippet | undefined> = {};
+	let chatTabBarActions: Record<string, import('svelte').Snippet | undefined> = {};
 	let chatStreamingStates: Record<string, boolean> = {};
-	// Each chat writes its artifacts here; its artifacts tab reads them.
-	const chatArtifacts: Record<string, Writable<{ type: string; content: string }[]>> = {};
-	const getChatArtifacts = (id: string) => (chatArtifacts[id] ??= writable([]));
-	const getArtifactsStore = (sourceTabId = mainChatTabId) =>
-		sourceTabId === mainChatTabId ? mainArtifacts : getChatArtifacts(sourceTabId);
-	// The code block each artifacts tab was last asked to show.
-	let artifactSelections: Record<string, { code: string }> = {};
-	let queuedArtifactCode: { code?: string } | null = null;
+	// Each chat writes its previews here; its preview tab reads them.
+	const chatPreviews: Record<string, Writable<{ type: string; content: string }[]>> = {};
+	const getChatPreviews = (id: string) => (chatPreviews[id] ??= writable([]));
+	const getPreviewsStore = (sourceTabId = mainChatTabId) =>
+		sourceTabId === mainChatTabId ? mainPreviews : getChatPreviews(sourceTabId);
+	// The code block each preview tab was last asked to show.
+	let previewSelections: Record<string, { code: string }> = {};
+	let queuedPreviewCode: { code?: string } | null = null;
 	type ChatViewEntry = ReturnType<typeof chatViewEntry>;
 	/**
 	 * Where the tab layout of the current chat stands.
 	 * - idle: nothing is shown (before the first load, after a chat switch or sign-out)
 	 * - loading / loadFailed: the layout saved for `chatId` is being read, or could not be
 	 * - ready: the layout of `chatId` is shown; `error` reports a failed save
-	 * - carrying: a new chat kept the open pages and waits for `chatId` to move off `fromChatId`
 	 * - attaching / attachFailed: an unsaved layout is being moved to the chat `chatId`
 	 */
 	type ViewState =
@@ -269,7 +316,6 @@
 		| { status: 'loading'; entry: ChatViewEntry; chatId: string | null }
 		| { status: 'loadFailed'; entry: ChatViewEntry; chatId: string | null; error: string }
 		| { status: 'ready'; entry: ChatViewEntry; chatId: string | null; error: string }
-		| { status: 'carrying'; entry: ChatViewEntry; fromChatId: string | null }
 		| { status: 'attaching'; entry: ChatViewEntry; chatId: string; done: Promise<void> }
 		| { status: 'attachFailed'; entry: ChatViewEntry; chatId: string; error: string };
 	let viewState: ViewState = { status: 'idle' };
@@ -280,7 +326,7 @@
 	const setView = (next: ViewState) => {
 		viewState = next;
 		viewEntry = next.status === 'idle' ? null : next.entry;
-		viewReady = ['ready', 'carrying', 'attaching', 'attachFailed'].includes(next.status);
+		viewReady = ['ready', 'attaching', 'attachFailed'].includes(next.status);
 		viewError = 'error' in next ? next.error : '';
 	};
 	let sessionFailures: Record<string, { message: string; status?: number }> = {};
@@ -325,42 +371,12 @@
 		chatStreamingStates = {};
 		chatTitleEditors = {};
 		chatTabActions = {};
-		queuedArtifactCode = null;
-	}
-	/** Starts a new chat that keeps the open pages; everything else stays with the chat being left. */
-	export function carryPagesToNewChat() {
-		if (!viewReady || !$user?.id) return resetForChatSwitch();
-		leaveChatView();
-		let carried = tabs;
-		for (const tab of tabs.tabs) {
-			if (tab.id !== mainChatTabId && tab.kind !== 'page') carried = removeTab(carried, tab.id);
-		}
-		const kept = new Set(carried.tabs.map((tab) => tab.id));
-		const keep = <T,>(record: Record<string, T>) =>
-			Object.fromEntries(Object.entries(record).filter(([id]) => kept.has(id)));
-		dirtyFiles = keep(dirtyFiles);
-		fileContexts = keep(fileContexts);
-		chatStreamingStates = {};
-		chatTitleEditors = {};
-		chatTabActions = {};
-		queuedArtifactCode = null;
-		const entry = chatViewEntry($user.id, null, $temporaryChat);
-		entry.state = {
-			...entry.state,
-			panels: carried,
-			selectedMachineId: $selectedMachineId
-		};
-		setView({ status: 'carrying', entry, fromChatId: panelChatId });
-		tabs = carried;
-		hasExtraTabs = carried.tabs.some((tab) => tab.id !== mainChatTabId);
+		chatTabBarActions = {};
+		queuedPreviewCode = null;
 	}
 	export function attachChatViewTo(id: string): Promise<void> {
 		if (viewState.status === 'attaching') return viewState.done;
-		if (
-			viewState.status !== 'ready' &&
-			viewState.status !== 'carrying' &&
-			viewState.status !== 'attachFailed'
-		)
+		if (viewState.status !== 'ready' && viewState.status !== 'attachFailed')
 			return Promise.resolve();
 		const entry = viewState.entry;
 		if (entry.chatId === id) return Promise.resolve();
@@ -415,6 +431,8 @@
 		chatStreamingStates = {};
 		chatTitleEditors = {};
 		chatTabActions = {};
+		chatTabBarActions = {};
+		seenTabIds = new Set();
 		const entry = chatViewEntry($user.id, id, $temporaryChat);
 		const loading: ViewState = { status: 'loading', entry, chatId: id };
 		setView(loading);
@@ -426,19 +444,18 @@
 			let panels = setMainChatTab(entry.state.panels, true, mainTabTitle);
 			const mainGroup = panels.groups.find((group) => group.tabIds.includes(mainChatTabId));
 			const activeIds = [panels.activeId, mainGroup?.activeId];
-			// Opening a chat shows that chat, not the page or other chat it was left on. A folder opens
-			// as it was left; opening it again from inside shows the folder itself.
+			// Opening a chat shows that chat, not the page it was left on; a chat tab in front stays there.
+			// A folder opens as it was left; opening it again from inside shows the folder itself.
 			if (isFolderSessionId(id)) {
 				if (id === lastFolderView && !pendingPageTab) panels = activateTab(panels, mainChatTabId);
 			} else if (
 				panels.tabs.some(
-					(tab) =>
-						activeIds.includes(tab.id) &&
-						tab.id !== mainChatTabId &&
-						(tab.kind === 'page' || tab.kind === 'chat')
+					(tab) => activeIds.includes(tab.id) && tab.id !== mainChatTabId && tab.kind === 'page'
 				)
 			)
 				panels = activateTab(panels, mainChatTabId);
+			if (poppedHref) pendingPageTab = { href: poppedHref, label: '', replace: true };
+			poppedHref = '';
 			entry.state.panels = panels;
 			tabs = entry.state.panels;
 			dirtyFiles = {};
@@ -451,25 +468,19 @@
 			sessionAttempts = {};
 			lastFolderView = isFolderSessionId(id) ? id : null;
 			setView({ status: 'ready', entry, chatId: id, error: entry.error });
-			if (isFolderSessionId(id) && !entry.persisted && machineIdOf($selectedFolder?.data))
-				openFiles($selectedMachineId, $selectedFolder?.data?.working_directory || undefined);
 			hasExtraTabs = tabs.tabs.some((tab) => tab.id !== mainChatTabId);
 		} catch (error) {
 			if (viewState === loading)
 				setView({ status: 'loadFailed', entry, chatId: id, error: String(error) });
 		}
 	}
-	/** Keeps the layout in step with the chat: carry it over, attach it to the new chat id, or load. */
+	/** Keeps the layout in step with the chat: attach it to the new chat id, or load. */
 	function followChat(current: ViewState, id: string | null) {
+		// Leaving a folder for anything else, even without a restore, means returning to it is not opening it again from inside.
+		if (!isFolderSessionId(id)) lastFolderView = null;
 		if (current.status === 'idle') return void restoreChatView(id);
-		// A folder keeps its own tabs; nothing is carried into it.
+		// A folder keeps its own tabs.
 		if (isFolderSessionId(id) && current.entry.chatId !== id) return void restoreChatView(id);
-		if (current.status === 'carrying') {
-			if (id === current.fromChatId) return;
-			if (id) void attachChatViewTo(id).catch(() => {});
-			else setView({ status: 'ready', entry: current.entry, chatId: id, error: '' });
-			return;
-		}
 		if (current.chatId === id) return;
 		const unsaved = !current.entry.chatId;
 		if (unsaved && id && (current.status === 'ready' || current.status === 'attachFailed'))
@@ -517,24 +528,26 @@
 		chatStreamingStates = {};
 		chatTitleEditors = {};
 		chatTabActions = {};
+		chatTabBarActions = {};
 		clearChatViews();
 	}
 	const forgetDraftsForUnreachableMachines = (..._connections: unknown[]) => {
 		captureView();
 		// A returning component must read disk before restoring its cached draft.
 		for (const tab of tabs.tabs) {
-			if (tab.machineId && !isMachineReachable(tab.machineId)) delete dirtyFiles[tab.id];
+			if (tab.machineId && !isMachineReachable(tab.machineId, tab.chatId))
+				delete dirtyFiles[tab.id];
 		}
 		dirtyFiles = { ...dirtyFiles };
 	};
 	$: if (isMounted && viewReady)
 		forgetDraftsForUnreachableMachines($machines, $settings, $config, $user);
 	const resolveTabConnection = (tab: Tab) => {
-		if (!tab.machineId || !isMachineReachable(tab.machineId)) return null;
+		if (!tab.machineId || !isMachineReachable(tab.machineId, tab.chatId)) return null;
 		const target = resolveMachineTarget(
 			tab.machineId,
 			$machines ?? [],
-			localStorage.token ?? '',
+			getAccessToken() ?? '',
 			tab.target?.context ?? {
 				// A session that came along with a chat stays under that chat.
 				chatId: (tab.kind !== 'chat' && tab.chatId) || panelChatId,
@@ -544,19 +557,17 @@
 		if (target) tab.target = target;
 		return target;
 	};
+	/** The folder new sessions on `target` start in: the open file panel's, else the chat folder's. */
+	const workingDirectory = (target: MachineTarget) =>
+		getCurrentDirectory(target.selector) ||
+		(machineIdOf($selectedFolder?.data) === target.selector
+			? $selectedFolder?.data?.working_directory || undefined
+			: undefined);
 	const startSession = (chatView: NonNullable<typeof viewEntry>, tab: Tab) => {
 		const target = resolveTabConnection(tab);
 		if (target) {
 			delete sessionFailures[tab.id];
-			void createViewSession(
-				chatView,
-				tab.id,
-				target,
-				getCurrentDirectory(target.selector) ||
-					(machineIdOf($selectedFolder?.data) === target.selector
-						? $selectedFolder?.data?.working_directory || undefined
-						: undefined)
-			);
+			void createViewSession(chatView, tab.id, target, workingDirectory(target));
 		}
 	};
 	const stopSession = (target: MachineTarget, kind: Tab['kind'], sessionId: string) =>
@@ -635,9 +646,33 @@
 	let supportsMachine = false;
 	let supportsDesktop = false;
 	let supportsBrowser = false;
+	let supportsGit = false;
 	let featureCheckRequestId = 0;
+	// The repo the working directory is in, checked each time the + menu opens.
+	let gitRoot: string | null = null;
+	let gitRootKey = '';
+	const checkGitRoot = async () => {
+		const target = selectedConnection;
+		const key = JSON.stringify([target?.selector, target && workingDirectory(target)]);
+		if (key !== gitRootKey) gitRoot = null;
+		gitRootKey = key;
+		if (!target || !supportsGit) return (gitRoot = null);
+		try {
+			const status = await gitRequest<GitStatus>(target, workingDirectory(target) || '.', 'status');
+			if (key === gitRootKey) gitRoot = status.is_repo ? (status.root ?? null) : null;
+		} catch {
+			if (key === gitRootKey) gitRoot = null;
+		}
+	};
 	let releasePanel: (target: HTMLElement) => void = () => {};
-	const preservePanel = (target: HTMLElement) => ({ destroy: () => releasePanel(target) });
+	const preservePanel = (node: HTMLElement, target: HTMLElement | null = node) => ({
+		update: (next: HTMLElement | null) => {
+			target = next;
+		},
+		destroy: () => {
+			if (target) releasePanel(target);
+		}
+	});
 
 	// Move a single mounted panel between desktop, mobile, and its hidden parking spot.
 	const placePanel = (node: HTMLElement, target: HTMLElement | null) => {
@@ -661,8 +696,7 @@
 			}
 			// Wait until the drawer has attached its destination to the document.
 			void tick().then(() => {
-				if (panelVisible && panelTarget === destination && destination.isConnected)
-					move(destination);
+				if (panelTarget === destination && destination.isConnected) move(destination);
 			});
 		};
 		update(target);
@@ -670,11 +704,14 @@
 	};
 	const pageIcons: Record<string, typeof NotesIcon> = {
 		notes: NotesIcon,
+		tasks: TaskListIcon,
+		canvases: CanvasIcon,
+		artifacts: CubeIcon,
+		library: NotesIcon,
 		workspace: WorkspaceIcon,
 		automations: ClockIcon,
 		calendar: CalendarIcon,
 		playground: CodeIcon,
-		home: HomeIcon,
 		channels: HashtagIcon
 	};
 	const getTabIcon = (kind: Tab['kind']) =>
@@ -682,12 +719,13 @@
 			chat: 'chat-lines',
 			page: 'page',
 			files: 'folder',
+			git: 'git-branch',
 			file: 'page',
 			terminal: 'terminal',
 			browser: 'browser',
 			desktop: 'monitor',
-			artifacts: 'code',
-			preview: 'browser',
+			preview: 'code',
+			source: 'browser',
 			voice: 'microphone',
 			comments: 'chat-bubble',
 			overview: 'grid'
@@ -719,6 +757,45 @@
 		tabs = activateTab(tabs, id);
 		showTabs.set(true);
 	};
+	let historyEntry = `${get(page).state.tab} ${get(page).url.pathname}`;
+	let poppedHref = '';
+	// An open chat keeps its URL while other tabs are in front. A folder's chats are tabs too.
+	const canChangeUrl = (href: string) =>
+		href === mainChatHref ||
+		(!chatId &&
+			(href.startsWith('/c/') ||
+				!tabs.tabs.some((tab) => tab.chatId && location.pathname === `/c/${tab.chatId}`)));
+	const addHistoryEntry = (href: string) => {
+		if (new URL(href, location.origin).pathname === location.pathname) return;
+		// One entry is enough for Back to return to the chat.
+		if (!canChangeUrl(href) && activeTab?.kind === 'page') return;
+		const tab = uuidv4();
+		historyEntry = `${tab} ${get(page).url.pathname}`;
+		pushState(canChangeUrl(href) ? href : '', { ...get(page).state, tab });
+	};
+	const showAddressed = () => {
+		if (location.pathname !== new URL(mainChatHref, location.origin).pathname) {
+			const href = location.pathname + location.search + location.hash;
+			const active = tabs.tabs.find((tab) => tab.id === tabs.activeId);
+			if (
+				active?.kind === 'page' &&
+				!findPageTab(new URL(location.href)) &&
+				active.href?.split('/')[1] === location.pathname.split('/')[1]
+			)
+				void navigatePageTab(active.id, href);
+			else openPageTab({ href, label: '' });
+			return;
+		}
+		focusMainChat();
+		if (!isLargeScreen) showTabs.set(false);
+	};
+	const onHistoryEntryChange = (entry: string) => {
+		if (entry === historyEntry) return;
+		historyEntry = entry;
+		if (!get(navigating)) showAddressed();
+	};
+	// Only $page triggers this, since addHistoryEntry records its entry before $page catches up.
+	$: onHistoryEntryChange(`${$page.state.tab} ${$page.url.pathname}`);
 	const activateFilesOnDrag = (node: HTMLElement, tab: Tab) => {
 		if (tab.kind !== 'files') return;
 		let timer: ReturnType<typeof setTimeout> | undefined;
@@ -757,7 +834,7 @@
 		if (tab.machineId) {
 			const target =
 				tab.target ??
-				resolveMachineTarget(tab.machineId, $machines ?? [], localStorage.token, {
+				resolveMachineTarget(tab.machineId, $machines ?? [], getAccessToken(), {
 					chatId: panelChatId,
 					modelId: modelId ?? null
 				});
@@ -777,7 +854,7 @@
 			chatId: url.pathname.startsWith('/c/')
 				? decodeURIComponent(url.pathname.slice(3))
 				: undefined,
-			initialPrompt: chat ? (url.searchParams.get('q') ?? '') : undefined,
+			initialDraft: chat ? (url.searchParams.get('q') ?? '') : undefined,
 			label: request.label || $i18n.t(chat ? 'Chat' : 'Loading...')
 		};
 	};
@@ -786,12 +863,18 @@
 			(tab) =>
 				(tab.href && pageTabKey(new URL(tab.href, location.origin)) === pageTabKey(url)) ||
 				(tab.kind === 'chat' && tab.chatId && url.pathname === `/c/${tab.chatId}`) ||
-				(url.pathname === '/workspace' && tab.href?.startsWith('/workspace/'))
+				(url.pathname === '/workspace' && tab.href?.startsWith('/workspace/')) ||
+				(url.pathname === '/library' && tab.href?.startsWith('/library/'))
 		);
 	// A folder's tabs are not there yet while the chat being left is still shown.
 	const isPanelViewReady = (id: string | null, entry: ChatViewEntry | null) =>
 		!isFolderSessionId(id) || entry?.chatId === id;
-	export const openPageTab = (request: { href: string; label: string; inSplit?: boolean }) => {
+	export const openPageTab = (request: {
+		href: string;
+		label: string;
+		inSplit?: boolean;
+		replace?: boolean;
+	}) => {
 		const url = new URL(request.href, location.origin);
 		if (url.origin !== location.origin || !pageTabKey(url)) return;
 		if (!viewReady || !isPanelViewReady(panelChatId, viewEntry)) {
@@ -799,19 +882,47 @@
 			return;
 		}
 		if ((url.pathname === '/' && !url.search) || request.href === mainChatHref) {
+			if (!request.replace) addHistoryEntry(mainChatHref);
 			focusMainChat();
 			return;
 		}
+		if (!request.replace) addHistoryEntry(request.href);
 		const existing = findPageTab(url);
 		if (existing) {
 			selectTab(existing.id);
 			if (
 				existing.kind === 'page' &&
 				existing.href !== request.href &&
-				url.pathname !== '/workspace'
+				url.pathname !== '/workspace' &&
+				url.pathname !== '/library'
 			)
 				void navigatePageTab(existing.id, request.href);
 		} else openPanel(createPageTab(request), request.inSplit);
+	};
+	const openNewNote = async () => {
+		const folderId = mainTabFolder?.id;
+		const note = await createNoteHandler(
+			dayjs().locale($i18n.language).format('YYYY-MM-DD'),
+			'',
+			'',
+			folderId
+		);
+		if (!note) return;
+		openPageTab({ href: `/notes/${note.id}`, label: note.title });
+		if (folderId) void refreshFolderChatLists(folderId);
+	};
+	const openNewCanvas = async () => {
+		const canvas = await createCanvas(
+			getAccessToken(),
+			$i18n.t('Untitled canvas'),
+			mainTabFolder?.id
+		).catch((error) => {
+			toast.error(`${error}`);
+			return null;
+		});
+		if (!canvas) return;
+		openPageTab({ href: `/canvases/${canvas.id}`, label: canvas.title });
+		if (mainTabFolder) void refreshFolderChatLists(mainTabFolder.id);
 	};
 	/** Brings the live shells and browsers of a chat into its folder's tabs. */
 	export const joinChatSessions = async (id: string) => {
@@ -835,7 +946,7 @@
 			tabs = activateTab(openTab(tabs, joined), activeId);
 		}
 	};
-	const navigatePageTab = async (id: string, href: string) => {
+	const navigatePageTab = async (id: string, href: string, push = false) => {
 		const url = new URL(href, location.origin);
 		if (url.pathname === '/' && !url.search) {
 			await closeTab(id);
@@ -845,13 +956,16 @@
 		const existing = findPageTab(url);
 		if (existing?.kind === 'page' && existing.id !== id) {
 			await closeTab(id);
-			if (!tabs.tabs.some((tab) => tab.id === id)) openPageTab({ href, label: '' });
+			if (!tabs.tabs.some((tab) => tab.id === id)) openPageTab({ href, label: '', replace: !push });
 			return;
 		}
 		if (!((await pageViews[id]?.requestClose()) ?? true)) return;
 		if (url.pathname === '/' || url.pathname.startsWith('/c/')) {
-			openPageTab({ href, label: '' });
-		} else if (viewEntry) updateViewTab(viewEntry, id, { href });
+			openPageTab({ href, label: '', replace: !push });
+		} else if (viewEntry) {
+			if (push && id === tabs.activeId) addHistoryEntry(href);
+			updateViewTab(viewEntry, id, { href });
+		}
 		await tick();
 	};
 
@@ -868,86 +982,86 @@
 		if (duplicate) void closeTab(duplicate.id);
 	}
 
-	const openFiles = (
-		machineId = $selectedMachineId,
-		directory?: string,
-		newTab = false,
-		sourceModelId = modelId
-	) => {
-		if (!machineId && !showFilesTab)
-			return askForMachine(() => openFiles($selectedMachineId, directory, newTab, sourceModelId));
-		if (machineId ? !isMachineReachable(machineId) : !showFilesTab) return;
-		const target = resolveMachineTarget(machineId, $machines ?? [], localStorage.token, {
-			chatId: panelChatId,
-			modelId: sourceModelId ?? null
-		});
-		const pinnedModel = target?.context.modelId ?? null;
+	// Keep a side chat's files on the connection that produced them.
+	const fileChatId = (target: MachineTarget | null) =>
+		target?.context.chatId && target.context.chatId !== panelChatId
+			? target.context.chatId
+			: undefined;
+	const sameFileTarget = (tab: Tab, target: MachineTarget | null) =>
+		tab.machineId === target?.selector &&
+		(tab.chatId ?? undefined) === fileChatId(target) &&
+		(tab.target?.context.modelId ?? null) === (target?.context.modelId ?? null);
+
+	export const openMachinePath: OpenMachinePath = (target, path, type) => {
+		if (type === 'directory') openFiles(target, path);
+		else openFile(path, target);
+	};
+
+	const openFiles = (target = selectedConnection, directory?: string, newTab = false) => {
+		if (!target && !showFilesTab)
+			return askForMachine(() => openFiles(selectedConnection, directory, newTab));
+		const machineId = target?.selector;
+		const matches = (tab: Tab) => tab.kind === 'files' && sameFileTarget(tab, target);
 		const existing = newTab
 			? undefined
-			: (tabs.tabs.find(
-					(tab) =>
-						tab.id === tabs.activeId &&
-						tab.kind === 'files' &&
-						(tab.machineId ?? null) === machineId &&
-						(tab.target?.context.modelId ?? null) === pinnedModel
-				) ??
-				tabs.tabs.find(
-					(tab) =>
-						tab.kind === 'files' &&
-						(tab.machineId ?? null) === machineId &&
-						(tab.target?.context.modelId ?? null) === pinnedModel
-				));
+			: (tabs.tabs.find((tab) => tab.id === tabs.activeId && matches(tab)) ??
+				tabs.tabs.find(matches));
 		if (!existing && machineContext?.machineId === machineId)
-			directory ??= machineContext.currentDirectory || undefined;
+			directory ??= machineContext?.currentDirectory || undefined;
 		const id = existing?.id ?? uuidv4();
 		openPanel({
 			id,
 			kind: 'files',
 			label: $i18n.t('Files'),
-			machineId: machineId ?? undefined,
+			machineId,
 			target: target ?? undefined,
+			chatId: fileChatId(target),
 			path: directory
 		});
 		const view = fileViews[id];
 		if (
 			directory &&
-			view &&
-			view.captureView()?.directory?.replace(/\/+$/, '') !== directory.replace(/\/+$/, '')
+			view?.captureView?.()?.directory?.replace(/\/+$/, '') !== directory.replace(/\/+$/, '')
 		)
-			void view.browseDirectory(directory);
+			void view?.browseDirectory?.(directory);
 	};
-	const openFile = (
-		path: string,
-		machineId: string,
-		page?: number | null,
-		sourceModelId = modelId
-	) => {
-		if (!isMachineReachable(machineId)) return;
-		const target = resolveMachineTarget(machineId, $machines ?? [], localStorage.token, {
-			chatId: panelChatId,
-			modelId: sourceModelId ?? null
-		});
-		const pinnedModel = target?.context.modelId ?? null;
+	const openFile = (path: string, target = selectedConnection, page?: number | null) => {
+		if (!target) return;
+		const { selector: machineId, context } = target;
+		const sourceChatId = fileChatId(target);
 		path = path.replace(/\\/g, '/').replace(/\/{2,}/g, '/');
+		const existing = tabs.tabs.find(
+			(tab) =>
+				tab.kind === 'file' && !tab.untitled && tab.path === path && sameFileTarget(tab, target)
+		);
 		const id =
-			tabs.tabs.find(
-				(tab) =>
-					tab.kind === 'file' &&
-					!tab.untitled &&
-					tab.machineId === machineId &&
-					(tab.target?.context.modelId ?? null) === pinnedModel &&
-					tab.path === path
-			)?.id ?? fileTabId(JSON.stringify([machineId, pinnedModel]), path);
+			existing?.id ?? fileTabId(JSON.stringify([machineId, context.modelId, sourceChatId]), path);
 		openPanel({
 			id,
 			kind: 'file',
 			label: path.split('/').pop() || path,
-			machineId: machineId,
-			target: target ?? undefined,
+			machineId,
+			target,
+			chatId: sourceChatId,
 			path,
 			page
 		});
 		if (page != null) fileViews[id]?.revealPage?.(page);
+	};
+	const openGit = (machineId: string, root: string, sourceModelId = modelId) => {
+		if (!isMachineReachable(machineId)) return;
+		const target = resolveMachineTarget(machineId, $machines ?? [], getAccessToken(), {
+			chatId: panelChatId,
+			modelId: sourceModelId ?? null
+		});
+		openPanel({
+			id: JSON.stringify(['git', machineId, target?.context.modelId ?? null, root]),
+			kind: 'git',
+			label: root.split('/').filter(Boolean).pop() || $i18n.t('Git'),
+			machineId,
+			target: target ?? undefined,
+			directory: root
+		});
 	};
 	const openNewFileTab = () => {
 		if (!selectedConnection) return askForMachine(openNewFileTab);
@@ -964,19 +1078,19 @@
 				activeFileContext?.machineId === selectedConnection.selector ? activeFileContext : undefined
 		});
 	};
-	/** Opens the artifacts tab of the chat in `sourceTabId` beside that chat. */
-	export const openArtifacts = (code?: string, sourceTabId = mainChatTabId, inSplit = true) => {
+	/** Opens the preview tab of the chat in `sourceTabId` beside that chat. */
+	export const openPreview = (code?: string, sourceTabId = mainChatTabId, inSplit = true) => {
 		if (!$visibleControls['chat.artifacts']) return;
 		if (sourceTabId === mainChatTabId && !viewReady) {
 			// the chat's messages can render before its tabs are restored
-			queuedArtifactCode = { code };
+			queuedPreviewCode = { code };
 			return;
 		}
-		if (!get(getArtifactsStore(sourceTabId)).length) return;
-		const id = `artifacts:${sourceTabId}`;
-		if (code) artifactSelections = { ...artifactSelections, [id]: { code } };
+		if (!get(getPreviewsStore(sourceTabId)).length) return;
+		const id = `preview:${sourceTabId}`;
+		if (code) previewSelections = { ...previewSelections, [id]: { code } };
 		openPanel(
-			{ id, kind: 'artifacts', label: $i18n.t('Artifacts'), sourceTabId },
+			{ id, kind: 'preview', label: $i18n.t('Preview'), sourceTabId },
 			inSplit,
 			sourceTabId
 		);
@@ -994,26 +1108,25 @@
 			sourceTabId
 		});
 	};
-	$: if (viewReady && queuedArtifactCode) {
-		const { code } = queuedArtifactCode;
-		queuedArtifactCode = null;
-		openArtifacts(code);
+	$: if (viewReady && queuedPreviewCode) {
+		const { code } = queuedPreviewCode;
+		queuedPreviewCode = null;
+		openPreview(code);
 	}
 	export const openFeatureTab = (
-		kind: 'artifacts' | 'preview' | 'voice' | 'comments' | 'chat',
+		kind: 'preview' | 'source' | 'voice' | 'comments' | 'chat',
 		inSplit = false,
-		text?: string,
-		files?: any[]
+		draft?: ReturnType<typeof getEmbeddedDraft>
 	) => {
 		if (!availableViews.some((view) => view.kind === kind && view.available)) return;
-		if (kind === 'artifacts') return openArtifacts(undefined, mainChatTabId, inSplit);
-		if (kind === 'preview') return openPreview();
+		if (kind === 'preview') return openPreview(undefined, mainChatTabId, inSplit);
+		if (kind === 'source') return openSource();
 		const view = availableViews.find((view) => view.kind === kind)!;
 		if (kind === 'chat') {
 			if (!viewReady || !viewEntry) return false;
 			const id = uuidv4();
 			if (mainTabFolder?.canEdit) {
-				viewEntry.transient[`chat:${id}`] = { embeddedDraft: getEmbeddedDraft(text, files) };
+				viewEntry.transient[`chat:${id}`] = { embeddedDraft: draft ?? getEmbeddedDraft() };
 			}
 			let chatNumber = 1;
 			while (tabs.tabs.some((tab) => tab.kind === 'chat' && tab.chatNumber === chatNumber))
@@ -1036,22 +1149,29 @@
 		}
 		openPanel({ id: kind, kind, label: view.label }, inSplit);
 	};
-	const openPreview = () => {
+	const openSource = () => {
 		const sourceTabId = embedSourceTab?.id;
 		const sourceGroup = tabs.groups.find((group) => group.tabIds.some((id) => id === sourceTabId));
 		// Each cited source has its own tab; citing it again shows the new passages there.
-		const id = `preview:${$embed.file?.id ?? $embed.key ?? $embed.url}`;
+		const id = `source:${$embed.file?.id ?? $embed.key ?? $embed.url}`;
 		tabs = {
 			...tabs,
 			tabs: tabs.tabs.map((tab) => (tab.id === id ? { ...tab, embed: $embed } : tab))
 		};
 		// A source cited in the main chat opens beside it, so the answer stays readable.
-		openPanel({ id, kind: 'preview', label: $i18n.t('Preview'), embed: $embed }, !sourceGroup);
+		openPanel({ id, kind: 'source', label: $i18n.t('Source'), embed: $embed }, !sourceGroup);
 		// A source cited in a chat tab opens in that tab's group, so the main chat stays in view.
 		if (sourceGroup) tabs = moveTabToGroup(tabs, id, sourceGroup.id);
 	};
 
 	type SplitDrop = GroupRect & { groupId: string; edge: SplitEdge | null };
+	// Drop edges are on screen; the layout is logical, so RTL swaps left and right.
+	const logicalEdge = (edge: SplitEdge): SplitEdge =>
+		document.documentElement.dir === 'rtl' && (edge === 'left' || edge === 'right')
+			? edge === 'left'
+				? 'right'
+				: 'left'
+			: edge;
 	let chatDropPreview: SplitDrop | null = null;
 	let draggedTabId = '';
 	let pendingTabDrop: (() => void) | null = null;
@@ -1077,6 +1197,7 @@
 		)
 			return null;
 		if (!internal && event.target.closest('[data-composer-id]')) return null;
+		if (event.target.closest('[role="separator"]')?.parentElement === paneCanvas) return null;
 		const group = event.target.closest<HTMLElement>('[data-panel-group]');
 		const panel = event.target.closest('#controls-container');
 		const main = !group && !panel;
@@ -1103,7 +1224,13 @@
 		const edge = edges.sort((a, b) => a.distance - b.distance)[0]?.edge ?? null;
 		if (main && !edge) {
 			if (!$showTabs && isLargeScreen) return null;
-			if (internal || event.clientX < rect.right - rect.width * 0.3) return null;
+			if (
+				internal ||
+				(document.documentElement.dir === 'rtl'
+					? event.clientX > rect.left + rect.width * 0.3
+					: event.clientX < rect.right - rect.width * 0.3)
+			)
+				return null;
 			return {
 				groupId: tabs.activeGroupId,
 				edge: null,
@@ -1127,7 +1254,14 @@
 		};
 	};
 	export const handleChatDragOver = (event: DragEvent) => {
-		chatDropPreview = getChatDropZone(event);
+		const zone = getChatDropZone(event);
+		// dragover fires on every pointer move; only re-render when the zone changes
+		if (
+			!zone ||
+			!chatDropPreview ||
+			(Object.keys(zone) as (keyof SplitDrop)[]).some((key) => zone[key] !== chatDropPreview![key])
+		)
+			chatDropPreview = zone;
 		if (chatDropPreview || event.dataTransfer?.types.includes('Files')) event.preventDefault();
 		if (chatDropPreview)
 			event.dataTransfer!.dropEffect =
@@ -1201,7 +1335,7 @@
 				);
 			}
 			tabs = bounds.edge
-				? splitTab(tabs, id, groupId, bounds.edge)
+				? splitTab(tabs, id, groupId, logicalEdge(bounds.edge))
 				: moveTabToGroup(tabs, id, groupId);
 			showTabs.set(true);
 		};
@@ -1228,7 +1362,12 @@
 		const split = resizingSplit;
 		const ratio =
 			split.direction === 'horizontal'
-				? ((event.clientX - rect.left) / rect.width - split.left) / split.width
+				? ((document.documentElement.dir === 'rtl'
+						? rect.right - event.clientX
+						: event.clientX - rect.left) /
+						rect.width -
+						split.left) /
+					split.width
 				: ((event.clientY - rect.top) / rect.height - split.top) / split.height;
 		tabs = { ...tabs, layout: resizeSplit(tabs.layout, split.id, ratio) };
 	};
@@ -1236,20 +1375,25 @@
 		resizingSplit = null;
 		isDragging = false;
 	};
-	const openNewTerminalTab = () => {
-		if (!selectedConnection) return askForMachine(openNewTerminalTab);
+	const nextTerminalNumber = () => {
 		let terminalNumber = 1;
 		while (
 			tabs.tabs.some((tab) => tab.kind === 'terminal' && tab.terminalNumber === terminalNumber)
 		) {
 			terminalNumber++;
 		}
+		return terminalNumber;
+	};
+	const openNewTerminalTab = (initialCommand?: string) => {
+		if (!selectedConnection) return askForMachine(() => openNewTerminalTab(initialCommand));
+		const terminalNumber = nextTerminalNumber();
 		const id = uuidv4();
 		openPanel({
 			id,
 			kind: 'terminal',
 			label: `${$i18n.t('Terminal')} ${terminalNumber}`,
 			terminalNumber,
+			initialCommand,
 			machineId: selectedConnection.selector,
 			target: { ...selectedConnection }
 		});
@@ -1265,20 +1409,8 @@
 			target: { ...selectedConnection }
 		});
 	};
-	const getBrowserBaseUrl = (target: MachineTarget) => {
-		const machine = ($machines ?? []).find((item) => item.id === target.selector);
-		return chatContextNeedsSavedChat(machine) && target.context.chatId
-			? `${target.baseUrl}/chats/${encodeURIComponent(target.context.chatId)}`
-			: target.baseUrl;
-	};
-	const openBrowser = (
-		port?: number,
-		machineId = $selectedMachineId,
-		baseUrl?: string,
-		initialUrl?: string
-	) => {
-		if (!machineId)
-			return askForMachine(() => openBrowser(port, $selectedMachineId, baseUrl, initialUrl));
+	const openBrowser = (port?: number, machineId = $selectedMachineId, initialUrl?: string) => {
+		if (!machineId) return askForMachine(() => openBrowser(port, $selectedMachineId, initialUrl));
 		if (!isMachineReachable(machineId)) return;
 		const url = initialUrl ?? (port ? `http://localhost:${port}/` : undefined);
 		const existing =
@@ -1295,18 +1427,12 @@
 			return;
 		}
 		const target = machineId
-			? resolveMachineTarget(machineId, $machines ?? [], localStorage.token ?? '', {
+			? resolveMachineTarget(machineId, $machines ?? [], getAccessToken() ?? '', {
 					chatId: panelChatId,
 					modelId: modelId ?? null
 				})
 			: null;
 		if (!target) return;
-		const machine = ($machines ?? []).find((item) => item.id === machineId);
-		const proxyBase =
-			baseUrl ??
-			(target && chatContextNeedsSavedChat(machine) && panelChatId
-				? `${target.baseUrl}/chats/${encodeURIComponent(panelChatId)}`
-				: target?.baseUrl);
 		const id = uuidv4();
 		openPanel({
 			id,
@@ -1314,10 +1440,45 @@
 			label: port ? `localhost:${port}` : $i18n.t('Browser'),
 			path: url,
 			machineId: machineId ?? undefined,
-			browserBaseUrl: proxyBase,
 			target: target ?? undefined
 		});
 		if (viewEntry && viewReady) startSession(viewEntry, tabs.tabs.find((tab) => tab.id === id)!);
+	};
+	/** Shows a browser, terminal or desktop that a model opened on a machine, beside its chat. */
+	export const openSessionTab: NonNullable<AppLayoutContext['openSessionTab']> = ({
+		kind,
+		machineId,
+		sessionId,
+		url,
+		chatId: sourceChatId
+	}) => {
+		if (!viewReady) return;
+		const terminalNumber = kind === 'terminal' ? nextTerminalNumber() : undefined;
+		const tab: Tab = {
+			id: `${kind}:${sessionId}`,
+			kind,
+			label:
+				kind === 'terminal'
+					? `${$i18n.t('Terminal')} ${terminalNumber}`
+					: $i18n.t(kind === 'browser' ? 'Browser' : 'Desktop'),
+			terminalNumber,
+			path: url,
+			machineId,
+			sessionId,
+			chatId: sourceChatId === panelChatId ? undefined : sourceChatId
+		};
+		const target = resolveTabConnection(tab);
+		if (!target) return;
+		if (kind === 'desktop') tab.id = JSON.stringify(['desktop', target.baseUrl]);
+		const existing = tabs.tabs.find((item) =>
+			sessionId ? item.sessionId === sessionId : item.id === tab.id
+		);
+		const chatTab = tabs.tabs.find((item) => item.kind === 'chat' && item.chatId === sourceChatId);
+		if (chatTab && !visibleTabIds.has(chatTab.id)) {
+			// The user is looking at something else: add the tab without switching to it.
+			if (!existing) tabs = activateTab(openTab(tabs, tab), tabs.activeId);
+		} else if (existing) selectTab(existing.id);
+		else openPanel(tab, true, chatTab?.id);
 	};
 	const closeTab = async (id: string) => {
 		if (id === mainChatTabId) return;
@@ -1352,12 +1513,12 @@
 				bridge?.end();
 				voiceCall.set(false);
 			}
-			if (tab.kind === 'preview') showEmbeds.set(false);
+			if (tab.kind === 'source') showEmbeds.set(false);
 			chatView.drafts.delete(id);
 			const previousPanels = chatView.state.panels;
 			let closedPanels = removeTab(previousPanels, id);
-			// a chat's artifacts have nothing to show once the chat is gone
-			if (tab.kind === 'chat') closedPanels = removeTab(closedPanels, `artifacts:${id}`);
+			// a chat's previews have nothing to show once the chat is gone
+			if (tab.kind === 'chat') closedPanels = removeTab(closedPanels, `preview:${id}`);
 			changeChatView(chatView, { ...chatView.state, panels: closedPanels });
 			if (chatView === viewEntry) {
 				tabs = chatView.state.panels;
@@ -1365,11 +1526,14 @@
 				delete fileContexts[id];
 				delete chatStreamingStates[id];
 				delete chatTitleEditors[id];
+				delete pageTabActions[id];
+				delete pageTitleEditors[id];
 				delete chatTabActions[id];
-				delete artifactSelections[id];
+				delete chatTabBarActions[id];
+				delete previewSelections[id];
 				if (tab.kind === 'chat') {
-					delete chatArtifacts[id];
-					delete artifactSelections[`artifacts:${id}`];
+					delete chatPreviews[id];
+					delete previewSelections[`preview:${id}`];
 				}
 				if (
 					!tabs.tabs.length ||
@@ -1470,7 +1634,7 @@
 				from.insertBefore(item, nextSibling?.parentNode === from ? nextSibling : null);
 				if (touchTarget) {
 					tabs = touchTarget.edge
-						? splitTab(tabs, id, touchTarget.groupId, touchTarget.edge)
+						? splitTab(tabs, id, touchTarget.groupId, logicalEdge(touchTarget.edge))
 						: moveTabToGroup(tabs, id, touchTarget.groupId);
 				} else if (!isTabDropHandled && !cancelled) tabs = moveTab(tabs, id, order.indexOf(id));
 				const drop = pendingTabDrop;
@@ -1582,20 +1746,20 @@
 					...commentAnchor
 				}
 			: null;
-	// A chat's artifacts or Overview tab names the chat it belongs to.
+	// A chat's preview or Overview tab names the chat it belongs to.
 	$: tabLabel = (tab: Tab) => {
 		if (tab.kind === 'terminal') return terminalTitles[tab.sessionId ?? ''] || tab.label;
 		// A cited file or web page names its own tab.
-		if (tab.kind === 'preview') return tab.embed?.title || tab.label;
+		if (tab.kind === 'source') return tab.embed?.title || tab.label;
 		const source =
-			(tab.kind === 'artifacts' || tab.kind === 'overview') &&
+			(tab.kind === 'preview' || tab.kind === 'overview') &&
 			tab.sourceTabId &&
 			tab.sourceTabId !== mainChatTabId
 				? tabs.tabs.find((item) => item.id === tab.sourceTabId)
 				: null;
 		return source ? `${tab.label} · ${source.label}` : tab.label;
 	};
-	$: showArtifactsTab = $mainArtifacts.length > 0 && $visibleControls['chat.artifacts'];
+	$: showPreviewTab = $mainPreviews.length > 0 && $visibleControls['chat.artifacts'];
 	// A temporary side chat tab keeps no chat id; a citation clicked there comes from the active tab.
 	$: embedSourceTab =
 		$embed?.chatId && $embed.chatId !== chatId
@@ -1608,16 +1772,14 @@
 					? activeTab
 					: undefined))
 			: undefined;
-	$: showPreviewTab = !!$embed && ($embed.chatId === chatId || !!embedSourceTab);
+	$: showSourceTab = !!$embed && ($embed.chatId === chatId || !!embedSourceTab);
+	// New chats, notes and canvases are saved in the current folder.
+	$: canCreate = canOpenChat && (!mainTabFolder || !!mainTabFolder.canEdit);
 	$: availableViews = [
 		{ kind: 'files', label: $i18n.t('Files'), available: showFilesTab },
-		{
-			kind: 'chat',
-			label: $i18n.t('New Chat'),
-			available: canOpenChat
-		},
-		{ kind: 'artifacts', label: $i18n.t('Artifacts'), available: showArtifactsTab },
+		{ kind: 'chat', label: $i18n.t('New Chat'), available: canCreate },
 		{ kind: 'preview', label: $i18n.t('Preview'), available: showPreviewTab },
+		{ kind: 'source', label: $i18n.t('Source'), available: showSourceTab },
 		{ kind: 'voice', label: $i18n.t('Voice'), available: !!bridge && $voiceCall },
 		{ kind: 'comments', label: $i18n.t('Comments'), available: showCommentsTab }
 	];
@@ -1637,7 +1799,7 @@
 			const view = availableViews.find((view) => view.available);
 			if (!view) return;
 			if (view.kind === 'files') openFiles();
-			else openFeatureTab(view.kind as 'artifacts' | 'preview' | 'voice' | 'comments' | 'chat');
+			else openFeatureTab(view.kind as 'preview' | 'source' | 'voice' | 'comments' | 'chat');
 		}
 		tabs = setSplitTabs(tabs, true);
 	};
@@ -1648,17 +1810,18 @@
 	};
 
 	const handleWorkspaceShortcut = (event: KeyboardEvent) => {
+		const shortcut = matchKeybinding(event);
 		if (
 			event.defaultPrevented ||
 			event.repeat ||
 			$settings?.keyboardShortcuts === false ||
+			!shortcut ||
 			document.querySelector('.modal, [role="alertdialog"]') ||
 			(event.target instanceof Element &&
 				event.target.closest('[role="dialog"], [role="menu"], [role="listbox"]'))
 		)
 			return;
 
-		const shortcut = matchKeybinding(event);
 		let action: (() => void) | undefined;
 		switch (shortcut) {
 			case Shortcut.VOICE_NOTE:
@@ -1676,8 +1839,22 @@
 			case Shortcut.OPEN_DESKTOP:
 				if ((supportsDesktop && selectedConnection) || canSelectMachine) action = openDesktop;
 				break;
+			case Shortcut.OPEN_GIT:
+				if (supportsGit && selectedConnection)
+					action = async () => {
+						const connection = selectedConnection!;
+						await checkGitRoot();
+						if (gitRoot) openGit(connection.selector, gitRoot);
+					};
+				break;
 			case Shortcut.NEW_CHAT_TAB:
 				if (canOpenChat) action = () => openFeatureTab('chat');
+				break;
+			case Shortcut.NEW_NOTE:
+				if (viewReady && !chatLoading && canCreate && $canUseNotes) action = openNewNote;
+				break;
+			case Shortcut.NEW_CANVAS:
+				if (viewReady && !chatLoading && canCreate && $canUseCanvas) action = openNewCanvas;
 				break;
 			case Shortcut.OPEN_COMMENTS:
 				if (showCommentsTab) action = () => openFeatureTab('comments');
@@ -1724,14 +1901,16 @@
 		action();
 	};
 
-	const isMachineReachable = (machineId: string) => {
+	const isMachineReachable = (machineId: string, sourceChatId?: string) => {
 		if (!$config?.features?.enable_tool_servers) return false;
 		const system = ($machines ?? []).find((machine) => !!machineId && machine.id === machineId);
-		return !!system && !(chatContextNeedsSavedChat(system) && !isSavedChatId(chatId));
+		return (
+			!!system && !(chatContextNeedsSavedChat(system) && !isSavedChatId(sourceChatId ?? chatId))
+		);
 	};
 	$: selectedConnection =
 		supportsMachineFiles && isMounted
-			? resolveMachineTarget($selectedMachineId, $machines ?? [], localStorage.token ?? '', {
+			? resolveMachineTarget($selectedMachineId, $machines ?? [], getAccessToken() ?? '', {
 					chatId: panelChatId,
 					modelId: modelId ?? null
 				})
@@ -1769,15 +1948,17 @@
 		supportsMachine = false;
 		supportsDesktop = false;
 		supportsBrowser = false;
+		supportsGit = false;
 		if (!selectedConnection) return;
 		try {
 			const result = await machineRequest<{
-				features?: { terminal?: boolean; desktop?: boolean; browser?: boolean };
+				features?: { terminal?: boolean; desktop?: boolean; browser?: boolean; git?: boolean };
 			}>(selectedConnection, '/api/config');
 			if (version === featureCheckRequestId) {
 				supportsMachine = result.features?.terminal !== false;
 				supportsDesktop = result.features?.desktop === true;
 				supportsBrowser = result.features?.browser === true;
+				supportsGit = result.features?.git === true;
 			}
 		} catch {
 			/* Files remain available when interactive terminals are disabled. */
@@ -1803,7 +1984,7 @@
 				.filter((view) => view.available && view.kind !== 'chat')
 				.map((view) => () => {
 					if (view.kind === 'files') openFiles();
-					else openFeatureTab(view.kind as 'artifacts' | 'preview' | 'voice' | 'comments' | 'chat');
+					else openFeatureTab(view.kind as 'preview' | 'source' | 'voice' | 'comments' | 'chat');
 				}),
 			...(supportsMachineFiles ? [openNewFileTab] : []),
 			...(supportsMachine ? [openNewTerminalTab] : []),
@@ -1835,8 +2016,8 @@
 		commentAnchor = typeof $showTabs === 'object' ? $showTabs : {};
 		openFeatureTab('comments');
 	}
-	$: if (viewReady && $showEmbeds && showPreviewTab) {
-		openPreview();
+	$: if (viewReady && $showEmbeds && showSourceTab) {
+		openSource();
 		showEmbeds.set(false);
 	}
 	$: if (viewReady && $voiceCall) openFeatureTab('voice');
@@ -1846,28 +2027,48 @@
 	$: if (viewReady && $showFileNav) {
 		const request = $showFileNav;
 		showFileNav.set(null);
-		if (request.chatId === chatId) openFiles(request.machineId, request.directory, true);
+		if (request.chatId === chatId && isMachineReachable(request.machineId)) {
+			const target = resolveMachineTarget(request.machineId, $machines ?? [], getAccessToken(), {
+				chatId: panelChatId,
+				modelId
+			});
+			if (target) openFiles(target, request.directory, true);
+		}
 	}
-	$: if (viewReady && $showFileNavPath && supportsMachineFiles && $selectedMachineId) {
+	$: if (viewReady && $showFileNavPath && selectedConnection) {
 		const request = $showFileNavPath;
 		showFileNavPath.set(null);
 		openFile(
 			typeof request === 'string' ? request : request.path,
-			$selectedMachineId,
+			selectedConnection,
 			typeof request === 'string' ? null : request.page
 		);
 	}
 
-	beforeNavigate(({ from, to, cancel, willUnload }) => {
+	beforeNavigate(({ from, to, cancel, willUnload, type }) => {
 		if (from?.url.pathname === to?.url.pathname) {
+			if (type === 'popstate') showAddressed();
 			// The router stays on the main chat while other tabs are in front; going there uncovers it.
-			if (to && location.pathname !== to.url.pathname) {
+			else if (
+				to &&
+				(location.pathname !== to.url.pathname ||
+					tabs.tabs.some(
+						(tab) =>
+							tab.id === tabs.activeId &&
+							tab.id !== mainChatTabId &&
+							(tab.kind === 'chat' || tab.kind === 'page')
+					))
+			) {
 				// A folder's chats are tabs, opened again by the route.
 				if (!mainTabFolder || !to.url.pathname.startsWith('/c/')) focusMainChat();
 				if (!isLargeScreen) showTabs.set(false);
 			}
 			return;
 		}
+		poppedHref =
+			type === 'popstate' && to && location.pathname !== to.url.pathname
+				? location.pathname + location.search + location.hash
+				: '';
 		captureView();
 		if (viewEntry) void flushChatView(viewEntry);
 		if (willUnload && hasChatViewDrafts()) cancel();
@@ -1889,7 +2090,11 @@
 	};
 
 	onMount(() => {
-		if (appLayout) appLayout.openPageTab = openPageTab;
+		if (appLayout) {
+			appLayout.openPageTab = openPageTab;
+			appLayout.openSessionTab = openSessionTab;
+			appLayout.runInTerminal = openNewTerminalTab;
+		}
 		const unregisterCapture = registerChatViewCapture(captureView);
 		const unsubscribeViews = chatViewChanges.subscribe(() => {
 			if (!viewEntry || !viewReady) return;
@@ -1899,7 +2104,7 @@
 		});
 		document.addEventListener('keydown', handleWorkspaceShortcut, true);
 		const unsubscribeVisibility = showTabs.subscribe((visible) => {
-			if (!isLargeScreen && !visible && panelTarget) releasePanel(panelTarget);
+			if ($mobile && visible && $showSidebar) showSidebar.set(false);
 		});
 		const mediaQuery = window.matchMedia('(min-width: 768px)');
 		mediaQuery.addEventListener('change', handleMediaQuery);
@@ -1920,6 +2125,8 @@
 
 		return () => {
 			if (appLayout?.openPageTab === openPageTab) delete appLayout.openPageTab;
+			if (appLayout?.openSessionTab === openSessionTab) delete appLayout.openSessionTab;
+			if (appLayout?.runInTerminal === openNewTerminalTab) delete appLayout.runInTerminal;
 			unregisterCapture();
 			unsubscribeViews();
 			document.removeEventListener('keydown', handleWorkspaceShortcut, true);
@@ -1956,27 +2163,33 @@
 	let seenTabIds = new Set<string>();
 	$: if ([...visibleTabIds].some((id) => !seenTabIds.has(id)))
 		seenTabIds = new Set([...seenTabIds, ...visibleTabIds]);
-	$: mainChatActive = fullWidth && visibleTabIds.has(mainChatTabId);
+	// Hiding the chat before its layout loads drops the input's focus.
+	$: mainChatActive =
+		fullWidth &&
+		(visibleTabIds.has(mainChatTabId) ||
+			(viewState.status === 'idle' && !isFolderSessionId(panelChatId)));
 	$: if (isMounted && viewReady && !chatLoading) {
 		const active = tabs.tabs.find((tab) => tab.id === tabs.activeId);
+		const main = active?.id === mainChatTabId || (active?.kind === 'chat' && isSavedChatId(chatId));
 		const href =
 			active?.kind === 'page'
 				? active.href
-				: active?.id === mainChatTabId
+				: main
 					? mainChatHref
 					: active?.kind === 'chat'
 						? active.chatId
 							? `/c/${active.chatId}`
 							: active.href
 						: null;
-		if (href) {
+		// Settings keeps its own address while it is open over the page.
+		if (href && canChangeUrl(href) && !get(page).state.settings) {
 			const url = new URL(href, location.origin);
 			if (active?.id === mainChatTabId && !isSavedChatId(chatId)) {
 				// delete() re-encodes the other parameters even when it removes nothing.
 				if ($temporaryChat !== ($settings?.temporaryChatByDefault ?? false))
 					url.searchParams.set('temporary-chat', String($temporaryChat));
 				else if (url.searchParams.has('temporary-chat')) url.searchParams.delete('temporary-chat');
-			} else if (active?.id === mainChatTabId && url.pathname === get(page).url.pathname) {
+			} else if (main && url.pathname === get(page).url.pathname) {
 				// Keep the query, such as ?message=, so a reload lands there again.
 				url.search = get(page).url.search;
 			}
@@ -2013,16 +2226,18 @@
 	<!-- LICENSE covers this Open WebUI browser-title identifier.
 	Do not alter, remove, obscure, or replace it except as LICENSE permits:
 	https://docs.openwebui.com/license. -->
-	<title
-		>{activeTab?.kind === 'page' ||
-		(activeTab?.kind === 'chat' &&
-			activeTab.id !== mainChatTabId &&
-			$settings.showChatTitleInTab !== false)
-			? `${activeTab.label} / ${$WEBUI_NAME}`
-			: $settings.showChatTitleInTab !== false && chatId && title
-				? `${title.length > 30 ? `${title.slice(0, 30)}...` : title} / ${$WEBUI_NAME}`
-				: $WEBUI_NAME}</title
-	>
+	{#if !$showSettings}
+		<title
+			>{activeTab?.kind === 'page' ||
+			(activeTab?.kind === 'chat' &&
+				activeTab.id !== mainChatTabId &&
+				$settings.showChatTitleInTab !== false)
+				? `${activeTab.label} / ${$WEBUI_NAME}`
+				: $settings.showChatTitleInTab !== false && chatId && title
+					? `${title.length > 30 ? `${title.slice(0, 30)}...` : title} / ${$WEBUI_NAME}`
+					: $WEBUI_NAME}</title
+		>
+	{/if}
 </svelte:head>
 
 <svelte:window
@@ -2050,7 +2265,7 @@
 		<div
 			class="absolute left-1/2 top-1/2 flex max-w-[calc(100%-1rem)] -translate-x-1/2 -translate-y-1/2 items-center gap-1.5 rounded-lg bg-base-0/95 px-2.5 py-1.5 text-xs text-base-600 shadow-sm ring-1 ring-base-1000/5 dark:bg-base-850/95 dark:text-base-300 dark:ring-base-0/10"
 		>
-			<Icon name="split-horizontal" size={14} strokeWidth={1.5} />
+			<Icon name="split-horizontal" class="size-3.5" strokeWidth={1.5} />
 			<span class="truncate">{$i18n.t('Open in side panel')}</span>
 		</div>
 	</div>
@@ -2065,7 +2280,7 @@
 		onclose={() => {
 			voiceNoteDestination = null;
 		}}
-		onsaved={(path) => openFile(path, target.target.selector)}
+		onsaved={(path) => openFile(path, target.target)}
 	/>
 {/if}
 
@@ -2077,7 +2292,7 @@
 			onclose={() => {
 				showQuickOpen = false;
 			}}
-			onselect={(path) => openFile(path, selectedConnection!.selector)}
+			onselect={(path) => openFile(path)}
 		/>
 	{/key}
 {/if}
@@ -2097,8 +2312,8 @@
 	on:dragover|capture={handleChatDragOver}
 	on:drop|capture={handleChatDrop}
 	on:dragleave={handleChatDragLeave}
-	class:hidden={!panelVisible || !panelTarget}
-	use:placePanel={panelVisible ? panelTarget : null}
+	class:hidden={!panelTarget}
+	use:placePanel={panelTarget}
 	class="h-full w-full min-h-0 flex flex-col {fullWidth
 		? 'absolute inset-0 pointer-events-none'
 		: ''}"
@@ -2113,7 +2328,7 @@
 			>
 				{viewError}
 				<button
-					class="underline ml-2"
+					class="underline ms-2"
 					on:click={() => {
 						if (viewState.status === 'attachFailed')
 							void attachChatViewTo(viewState.chatId).catch(() => {});
@@ -2134,7 +2349,7 @@
 		{#if fullWidth && viewReady && !chatLoading}
 			<button
 				type="button"
-				class="absolute right-2 top-1 z-20 flex size-7 items-center justify-center rounded-lg text-base-500 hover:bg-base-50/40 dark:text-base-400 dark:hover:bg-base-800/40 disabled:opacity-30 pointer-events-auto"
+				class="absolute end-2 top-1 z-20 flex size-7 items-center justify-center rounded-lg text-base-500 hover:bg-base-50/40 dark:text-base-400 dark:hover:bg-base-800/40 disabled:opacity-30 pointer-events-auto"
 				aria-label={$i18n.t('Split screen')}
 				title={[
 					$i18n.t('Split screen'),
@@ -2172,9 +2387,9 @@
 				aria-valuenow={Math.round(divider.ratio * 100)}
 				class="absolute z-30 pointer-events-auto touch-none group {divider.direction ===
 				'horizontal'
-					? 'w-1 -translate-x-1/2 cursor-col-resize'
+					? 'w-1 -translate-x-1/2 rtl:translate-x-1/2 cursor-col-resize'
 					: 'h-1 -translate-y-1/2 cursor-row-resize'}"
-				style:left={`${(divider.left + (divider.direction === 'horizontal' ? divider.width * divider.ratio : 0)) * 100}%`}
+				style:inset-inline-start={`${(divider.left + (divider.direction === 'horizontal' ? divider.width * divider.ratio : 0)) * 100}%`}
 				style:top={`${(divider.top + (divider.direction === 'vertical' ? divider.height * divider.ratio : 0)) * 100}%`}
 				style:width={divider.direction === 'vertical' ? `${divider.width * 100}%` : undefined}
 				style:height={divider.direction === 'horizontal' ? `${divider.height * 100}%` : undefined}
@@ -2233,14 +2448,18 @@
 				{:else if tab.kind === 'page' && tab.href}
 					<Page
 						bind:this={pageViews[tab.id]}
+						bind:actions={pageTabActions[tab.id]}
+						bind:titleEditor={pageTitleEditors[tab.id]}
 						href={tab.href}
 						active={visibleTabIds.has(tab.id)}
-						onNavigate={(href) => navigatePageTab(tab.id, href)}
+						onNavigate={(href, replace) => navigatePageTab(tab.id, href, !replace)}
 						onTitleChange={(label) => {
 							if (label && tabs.tabs.find((item) => item.id === tab.id)?.label !== label)
 								updateViewTab(chatView, tab.id, { label });
 						}}
 					/>
+					<!-- A page may hold a frame, which would swallow the drag. -->
+					{#if isDragging}<div class="absolute inset-0 z-10"></div>{/if}
 				{:else if tab.kind === 'voice' && bridge}
 					<CallPanel
 						{bridge}
@@ -2250,21 +2469,22 @@
 						{stopResponse}
 						{modelId}
 						chatId={chatId ?? ''}
+						{chatStreaming}
 						{eventTarget}
 						on:close={() => closeTab(tab.id)}
 					/>
-				{:else if tab.kind === 'preview'}
+				{:else if tab.kind === 'source'}
 					{#if tab.embed?.file?.knowledgeId}
 						<Knowledge embed={tab.embed} chatId={chatId ?? ''} />
 					{:else}
 						<Embeds embed={tab.embed} overlay={isDragging} />
 					{/if}
-				{:else if tab.kind === 'artifacts'}
+				{:else if tab.kind === 'preview'}
 					{@const source = tabs.tabs.find((item) => item.id === tab.sourceTabId)}
-					<Artifacts
+					<Preview
 						overlay={isDragging}
-						artifacts={getArtifactsStore(tab.sourceTabId)}
-						selection={artifactSelections[tab.id] ?? null}
+						previews={getPreviewsStore(tab.sourceTabId)}
+						selection={previewSelections[tab.id] ?? null}
 						chatId={(source?.id !== mainChatTabId && source?.kind === 'chat'
 							? source.chatId
 							: chatView.chatId) ?? ''}
@@ -2290,7 +2510,8 @@
 									sourceChat.showMessage(node.data.message, true);
 									return;
 								}
-								if (!visibleTabIds.has(mainChatTabId)) focusMainChat();
+								if (!isLargeScreen) showTabs.set(false);
+								else if (!visibleTabIds.has(mainChatTabId)) focusMainChat();
 								showMessage(node.data.message, true);
 							}}
 						/>
@@ -2298,11 +2519,14 @@
 				{:else if tab.kind === 'chat'}
 					<ChatTab
 						bind:this={chatViews[tab.id]}
+						tabActive={tab.id === tabs.activeId}
 						bind:streaming={chatStreamingStates[tab.id]}
 						bind:tabTitleEditor={chatTitleEditors[tab.id]}
 						bind:tabActions={chatTabActions[tab.id]}
-						artifacts={getChatArtifacts(tab.id)}
-						onOpenArtifacts={(code) => openArtifacts(code, tab.id)}
+						bind:tabBarActions={chatTabBarActions[tab.id]}
+						previews={getChatPreviews(tab.id)}
+						onOpenPreview={(code) => openPreview(code, tab.id)}
+						onOpenMachinePath={openMachinePath}
 						initialView={chatView.transient[`chat:${tab.id}`]}
 						chatId={tab.chatId ?? ''}
 						onChatUpdate={(chat) =>
@@ -2320,6 +2544,7 @@
 							: modelId}
 						{systemPrompt}
 						initialPrompt={tab.initialPrompt ?? ''}
+						initialDraft={tab.initialDraft ?? ''}
 					/>
 				{:else if tab.kind === 'comments' && currentComments}
 					{#key `${$user?.id}:$chatId={chatView.chatId}:${currentComments.comment_id ?? ''}`}
@@ -2385,8 +2610,11 @@
 									bind:this={terminalViews[tab.id]}
 									target={target!}
 									sessionId={tab.sessionId}
+									initialCommand={tab.initialCommand}
 									active={panelVisible && visibleTabIds.has(tab.id)}
 									overlay={isDragging}
+									onCommandSent={() =>
+										updateViewTab(chatView, tab.id, { initialCommand: undefined })}
 									onTitleChange={(title, process) => {
 										if (chatView !== viewEntry) return;
 										terminalTitles[tab.sessionId!] = title.trim();
@@ -2400,12 +2628,10 @@
 							{:else}
 								<Browser
 									bind:this={browserViews[tab.id]}
-									baseUrl={getBrowserBaseUrl(target!)}
 									{target}
 									sessionId={tab.sessionId}
 									active={panelVisible && visibleTabIds.has(tab.id)}
 									overlay={isDragging}
-									onOpenBrowser={(url) => openBrowser(undefined, tab.machineId, undefined, url)}
 									onNavigate={(path, label) => updateViewTab(chatView, tab.id, { path, label })}
 									onUnavailable={(message, status) => {
 										if (chatView === viewEntry)
@@ -2441,6 +2667,21 @@
 								label: path.split('/').pop() || path
 							});
 						}}
+					/>
+				{:else if tab.kind === 'git' && tab.machineId && target}
+					<GitBar
+						standalone
+						bind:this={gitViews[tab.id]}
+						initialView={chatView.transient[`git:${tab.id}`]}
+						bind:diffMode={fileGitDiffModes[tab.machineId]}
+						bind:hideWhitespace={fileGitHideWhitespace[tab.machineId]}
+						{target}
+						chatId={chatView.chatId}
+						directory={tab.directory ?? '.'}
+						active={panelVisible && visibleTabIds.has(tab.id)}
+						onOpenFile={(path) => openFile(path, target)}
+						onOpenDirectory={(path) => openFiles(target, path)}
+						{onDraftPrompt}
 					/>
 				{:else if (tab.kind === 'files' || tab.kind === 'file') && tab.machineId}
 					{@const fileTarget = isMounted ? resolveTabConnection(tab) : null}
@@ -2494,13 +2735,11 @@
 										active={panelVisible && visibleTabIds.has(tab.id)}
 										manageFileRequests={false}
 										showTerminalDock={tab.kind === 'files'}
-										onOpenFile={(path, page) =>
-											openFile(path, tab.machineId!, page, fileTarget?.context.modelId)}
-										onBrowseDirectory={(path) =>
-											openFiles(tab.machineId, path, false, fileTarget?.context.modelId)}
+										onOpenFile={(path, page) => openFile(path, fileTarget, page)}
+										onBrowseDirectory={(path) => openFiles(fileTarget, path)}
 										{onAskFile}
 										overlay={isDragging}
-										chatId={chatView.chatId}
+										chatId={tab.chatId ?? chatView.chatId}
 										bind:machineContext={fileContexts[tab.id]}
 									/>
 								{/await}
@@ -2520,10 +2759,9 @@
 									tab.path ??
 									'.'}
 								active={panelVisible && visibleTabIds.has(tab.id)}
-								onOpenFile={(path) =>
-									openFile(path, tab.machineId!, null, fileTarget?.context.modelId)}
-								onOpenDirectory={(path) =>
-									openFiles(tab.machineId, path, false, fileTarget?.context.modelId)}
+								onOpenFile={(path) => openFile(path, fileTarget)}
+								onOpenDirectory={(path) => openFiles(fileTarget, path)}
+								onOpenTab={(root) => openGit(tab.machineId!, root, fileTarget?.context.modelId)}
 								{onDraftPrompt}
 							/>
 						{/if}
@@ -2548,16 +2786,22 @@
 		class="flex h-9 items-center px-1.5 {fullWidth &&
 		layoutRects.groups[group.id]?.top === 0 &&
 		layoutRects.groups[group.id].left + layoutRects.groups[group.id].width > 0.999
-			? 'pr-10'
+			? 'pe-10'
 			: ''} gap-1 shrink-0 pointer-events-auto select-none col-start-1 row-start-1 min-w-0 z-10"
 	>
 		<div class="flex items-center gap-0.5 flex-1 min-w-0 py-0.5">
+			<!-- A tab list may hold only tabs, so it owns them and their buttons stay in the strip. -->
 			<div
 				role="tablist"
+				aria-label={$i18n.t('Tabs')}
+				aria-owns={group.tabIds.map(toTabDomId).join(' ')}
+				class="sr-only"
+			></div>
+			<div
+				role="presentation"
 				data-swipe-no-gesture
 				use:makeTabsSortable
 				tabindex="-1"
-				aria-label={$i18n.t('Tabs')}
 				on:keydown={navigateTabs}
 				class="panel-tab-strip flex items-center gap-0.5 min-w-0 overflow-x-auto"
 				on:wheel|nonpassive={(event) => {
@@ -2580,7 +2824,7 @@
 							? mainTabFolder
 								? undefined
 								: tabTitleEditor
-							: chatTitleEditors[tab.id]}
+							: (chatTitleEditors[tab.id] ?? pageTitleEditors[tab.id])}
 					{@const PageIcon =
 						tab.kind === 'page' ? pageIcons[tab.href?.split(/[/?#]/)[1] ?? ''] : null}
 					<div
@@ -2590,8 +2834,8 @@
 						on:click={() => selectTab(tab.id)}
 						class="panel-tab flex cursor-pointer items-center gap-1.5 ps-2.5 pe-2 h-7 rounded-lg text-sm font-normal whitespace-nowrap shrink-0 transition {group.activeId ===
 						tab.id
-							? 'bg-base-100/40 dark:bg-base-800/25 text-base-700 dark:text-base-200'
-							: 'text-base-500 dark:text-base-400 hover:bg-base-100/30 dark:hover:bg-base-800/20 hover:text-base-600 dark:hover:text-base-300'}"
+							? 'bg-base-1000/[0.03] dark:bg-base-0/[0.045] text-base-700 dark:text-base-200'
+							: 'text-base-500 dark:text-base-400 hover:bg-base-1000/[0.02] dark:hover:bg-base-0/[0.025] hover:text-base-600 dark:hover:text-base-300'}"
 					>
 						<button
 							role="tab"
@@ -2603,37 +2847,42 @@
 							aria-selected={group.activeId === tab.id}
 							tabindex={group.activeId === tab.id ? 0 : -1}
 							title={tab.id === mainChatTabId
-								? mainTabTitle
+								? mainTabLabel
 								: (tab.directory ?? tab.path ?? tabLabel(tab))}
-							aria-label={tab.id === mainChatTabId ? mainTabTitle : undefined}
+							aria-label={tab.id === mainChatTabId ? mainTabLabel : undefined}
 							class="flex h-full items-center gap-1.5 min-w-0"
 							on:dblclick={() => {
 								if (tab.kind === 'chat') void chatViews[tab.id]?.startRename();
+								if (tab.kind === 'page') pageViews[tab.id]?.startRename();
 								if (tab.id !== mainChatTabId) return;
 								if (mainTabFolder) void startFolderRename();
-								else onRenameMainTab?.();
+								else if (!mainTabTeam) onRenameMainTab?.();
 							}}
 						>
 							{#if (tab.id === mainChatTabId && chatStreaming) || (tab.kind === 'chat' && chatStreamingStates[tab.id])}
 								<Spinner className="size-3.5" />
 								<span class="sr-only">{$i18n.t('Generating...')}</span>
+							{:else if tab.id === mainChatTabId && !chatId && !mainTabFolder && !mainTabTeam}
+								<HomeIcon className="size-3.5 shrink-0" />
+							{:else if tab.id === mainChatTabId && mainTabTeam}
+								<TeamIcon team={{ meta: { icon: mainTabTeam.icon } }} className="size-3.5" />
 							{:else if tab.id === mainChatTabId && mainTabFolder}
 								{#if mainTabFolder.icon}
 									<Emoji shortCode={mainTabFolder.icon} className="size-3.5" />
 								{:else}
 									<FolderIcon className="size-3.5 shrink-0" strokeWidth="2" />
 								{/if}
-							{:else if tab.kind === 'preview' && tab.embed?.file?.knowledgeId}
+							{:else if tab.kind === 'source' && tab.embed?.file?.knowledgeId}
 								<Database className="size-3.5 shrink-0" />
-							{:else if tab.kind === 'file' || (tab.kind === 'preview' && tab.embed?.file)}
-								<Icon name={fileIconName(tabLabel(tab))} size={14} strokeWidth={1.4} />
+							{:else if tab.kind === 'file' || (tab.kind === 'source' && tab.embed?.file)}
+								<Icon name={fileIconName(tabLabel(tab))} class="size-3.5" strokeWidth={1.4} />
 							{:else if tab.kind === 'terminal'}
 								<Icon
 									name={terminalIconName(
 										terminalProcesses[tab.sessionId ?? ''] ?? '',
 										tabLabel(tab)
 									)}
-									size={14}
+									class="size-3.5"
 								/>
 							{:else if tab.kind === 'comments'}
 								<Annotation className="size-3.5 shrink-0" />
@@ -2642,12 +2891,19 @@
 							{:else if PageIcon}
 								<svelte:component this={PageIcon} className="size-3.5 shrink-0" />
 							{:else}
-								<Icon name={getTabIcon(tab.kind)} size={14} />
+								<Icon name={getTabIcon(tab.kind)} class="size-3.5" />
 							{/if}
 							{#if !titleEditor && !(tab.id === mainChatTabId && mainTabFolder && isRenamingFolder)}
 								<span class="max-w-30 overflow-hidden text-ellipsis"
 									>{tab.id === mainChatTabId ? mainTabTitle : tabLabel(tab)}</span
 								>
+								{#if tab.id === mainChatTabId && mainTabSection}
+									<ChevronRight
+										className="size-3 shrink-0 text-base-400 rtl:rotate-180 dark:text-base-500"
+										strokeWidth="2"
+									/>
+									<span class="shrink-0">{mainTabSection}</span>
+								{/if}
 							{/if}
 							{#if tab.kind === 'comments' && commentCount}<span class="text-base-400"
 									>{commentCount}</span
@@ -2656,6 +2912,7 @@
 						{@render titleEditor?.()}
 						{#if tab.untitled || dirtyFiles[tab.id]}<span
 								class="ms-1 size-1.5 shrink-0 rounded-full bg-base-400"
+								role="img"
 								aria-label={$i18n.t('Unsaved changes')}
 							></span>{/if}
 						{#if tab.id === mainChatTabId}
@@ -2680,11 +2937,14 @@
 								/>
 							{/if}
 							{@render tabActions?.()}
-						{:else if !titleEditor}{#if chatTabActions[tab.id]}<span class="-me-1 flex"
-									>{@render chatTabActions[tab.id]?.()}</span
+						{:else if !titleEditor}{#if chatTabActions[tab.id] ?? pageTabActions[tab.id]}<span
+									class="-me-1 flex"
+									>{@render (chatTabActions[tab.id] ?? pageTabActions[tab.id])?.()}</span
 								>{/if}<button
 								type="button"
-								class="flex items-center justify-center w-4 h-4 rounded text-base-400 hover:bg-base-200 hover:text-base-700 dark:hover:bg-base-0/10 dark:hover:text-base-0"
+								class="flex items-center justify-center {($settings?.highContrastMode ?? false)
+									? 'size-6'
+									: 'w-4 h-4'} rounded text-base-400 hover:bg-base-200 hover:text-base-700 dark:hover:bg-base-0/10 dark:hover:text-base-0"
 								title={[
 									$i18n.t('Close'),
 									$settings?.keyboardShortcuts !== false ? formatChord($keybindings.closeTab) : ''
@@ -2695,65 +2955,74 @@
 									? $i18n.t('End call')
 									: `${$i18n.t('Close')} ${tabLabel(tab)}`}
 								on:click|stopPropagation={() => closeTab(tab.id)}
-								><Icon name="xmark" size={12} /></button
+								><Icon name="xmark" class="size-3" /></button
 							>{/if}
 					</div>
 				{/each}
 			</div>
 			{#if canOpenNewTab && viewReady && !chatLoading}
-				<Dropdown align="start" closeOnSelect>
+				<Dropdown align="start" closeOnSelect onOpenChange={(open) => open && checkGitRoot()}>
 					<button
 						type="button"
 						class="flex items-center justify-center w-7 h-7 rounded-lg text-base-400 hover:text-base-600 dark:hover:text-base-300 transition-colors duration-100 shrink-0"
-						aria-label={$i18n.t('New tab')}><Icon name="plus" size={14} /></button
+						aria-label={$i18n.t('New tab')}><Icon name="plus" class="size-3.5" /></button
 					>
 					<div slot="content">
 						<DropdownMenu className="min-w-56">
 							{#if showFilesTab || canSelectMachine}
-								<button on:click={() => openFiles($selectedMachineId, undefined, true)}
-									><Icon name="folder" size={14} /><span class="flex-1 text-start"
+								<button on:click={() => openFiles(selectedConnection, undefined, true)}
+									><Icon name="folder" class="size-3.5" /><span class="flex-1 text-start"
 										>{$i18n.t('Files')}</span
 									><HotkeyHint name="openFiles" className="ms-auto" /></button
 								>
 							{/if}
+							{#if gitRoot && selectedConnection}
+								{@const root = gitRoot}
+								{@const connection = selectedConnection}
+								<button on:click={() => openGit(connection.selector, root)}
+									><Icon name="git-branch" class="size-3.5" /><span class="flex-1 text-start"
+										>{$i18n.t('Git')}</span
+									><HotkeyHint name="openGit" className="ms-auto" /></button
+								>
+							{/if}
 							{#if supportsMachineFiles || canSelectMachine}<button on:click={openNewFileTab}
-									><Icon name="page" size={14} /><span class="flex-1 text-start"
+									><Icon name="page" class="size-3.5" /><span class="flex-1 text-start"
 										>{$i18n.t('New File')}</span
 									><HotkeyHint name="newFile" className="ms-auto" /></button
 								>{/if}
-							{#if supportsMachine || canSelectMachine}<button on:click={openNewTerminalTab}
-									><Icon name="terminal" size={14} /><span class="flex-1 text-start"
+							{#if supportsMachine || canSelectMachine}<button on:click={() => openNewTerminalTab()}
+									><Icon name="terminal" class="size-3.5" /><span class="flex-1 text-start"
 										>{$i18n.t('New Terminal')}</span
 									><HotkeyHint name="newTerminal" className="ms-auto" /></button
 								>{/if}
-							{#if canVoiceNote || canSelectMachine}
-								<button on:click={openVoiceNote}>
-									<Icon name="microphone" size={14} />
-									<span class="flex-1 text-start">{$i18n.t('Voice Note')}</span>
-									<HotkeyHint name="voiceNote" className="ms-auto" />
-								</button>
-							{/if}
 							{#if supportsBrowser || canSelectMachine}<button on:click={() => openBrowser()}
-									><Icon name="browser" size={14} /><span class="flex-1 text-start"
+									><Icon name="browser" class="size-3.5" /><span class="flex-1 text-start"
 										>{$i18n.t('Browser')}</span
 									><HotkeyHint name="newBrowser" className="ms-auto" /></button
 								>{/if}
 							{#if supportsDesktop || canSelectMachine}<button on:click={openDesktop}
-									><Icon name="monitor" size={14} /><span class="flex-1 text-start"
+									><Icon name="monitor" class="size-3.5" /><span class="flex-1 text-start"
 										>{$i18n.t('Desktop')}</span
 									><HotkeyHint name="openDesktop" className="ms-auto" /></button
 								>{/if}
-							{#each newTabViews.filter((view) => view.kind !== 'artifacts') as view}
+							{#if canVoiceNote || canSelectMachine}
+								<button on:click={openVoiceNote}>
+									<Icon name="microphone" class="size-3.5" />
+									<span class="flex-1 text-start">{$i18n.t('Voice Note')}</span>
+									<HotkeyHint name="voiceNote" className="ms-auto" />
+								</button>
+							{/if}
+							{#each newTabViews.filter((view) => view.kind !== 'preview') as view}
 								<button
 									on:click={() =>
 										openFeatureTab(
-											view.kind as 'artifacts' | 'preview' | 'voice' | 'comments' | 'chat'
+											view.kind as 'preview' | 'source' | 'voice' | 'comments' | 'chat'
 										)}
 								>
 									{#if view.kind === 'comments'}
 										<Annotation className="size-3.5 shrink-0" />
 									{:else}
-										<Icon name={getTabIcon(view.kind as Tab['kind'])} size={14} />
+										<Icon name={getTabIcon(view.kind as Tab['kind'])} class="size-3.5" />
 									{/if}<span class="flex-1 text-start">{view.label}</span>
 									{#if view.kind === 'chat'}
 										<HotkeyHint name="newChatTab" className="ms-auto" />
@@ -2761,6 +3030,24 @@
 										<HotkeyHint name="openComments" className="ms-auto" />
 									{/if}
 								</button>
+								{#if view.kind === 'chat'}
+									{#if $canUseNotes}
+										<button on:click={openNewNote}>
+											<NotesIcon className="size-3.5 shrink-0" />
+											<span class="flex-1 text-start">{$i18n.t('New Note')}</span>
+											<HotkeyHint name="newNote" className="ms-auto" />
+										</button>
+									{/if}
+									{#if $canUseCanvas}
+										<button on:click={openNewCanvas}>
+											<CanvasIcon className="size-3.5 shrink-0" />
+											<span class="flex-1 text-start"
+												>{$i18n.t('settings.personal.shortcuts.newCanvas.label')}</span
+											>
+											<HotkeyHint name="newCanvas" className="ms-auto" />
+										</button>
+									{/if}
+								{/if}
 							{/each}
 							{#if groupChatOverview(group) ? Object.keys(groupChatOverview(group)?.history?.messages ?? {}).length > 0 : hasMessages}
 								<button on:click={() => openOverview(groupChatTabId(group))}>
@@ -2768,10 +3055,10 @@
 									<span class="flex-1 text-start">{$i18n.t('Overview')}</span>
 								</button>
 							{/if}
-							{#if showArtifactsTab}
-								<button on:click={() => openFeatureTab('artifacts')}>
-									<Icon name={getTabIcon('artifacts')} size={14} />
-									<span class="flex-1 text-start">{$i18n.t('Artifacts')}</span>
+							{#if showPreviewTab}
+								<button on:click={() => openFeatureTab('preview')}>
+									<Icon name={getTabIcon('preview')} class="size-3.5" />
+									<span class="flex-1 text-start">{$i18n.t('Preview')}</span>
 								</button>
 							{/if}
 						</DropdownMenu>
@@ -2783,13 +3070,17 @@
 			<div class="flex shrink-0 items-center gap-2">
 				{@render tabBarActions?.()}
 			</div>
+		{:else if chatTabBarActions[group.activeId]}
+			<div class="flex shrink-0 items-center gap-2">
+				{@render chatTabBarActions[group.activeId]?.()}
+			</div>
 		{/if}
 		{#if !fullWidth && (!isLargeScreen || group.id === tabs.groups[0].id)}
 			<button
 				type="button"
 				class="flex items-center justify-center w-7 h-7 rounded-lg text-base-400 hover:text-base-600 dark:hover:text-base-300 transition-colors duration-100 shrink-0"
 				on:click={() => showTabs.set(false)}
-				aria-label={$i18n.t('Hide tabs')}><Icon name="xmark" size={12} /></button
+				aria-label={$i18n.t('Hide tabs')}><Icon name="xmark" class="size-3" /></button
 			>
 		{/if}
 	</div>
@@ -2809,6 +3100,8 @@
 		let:backdropStyle
 	>
 		{#if visible}
+			<!-- Release before Drawer detaches its DOM so moveBefore keeps iframes alive. -->
+			<span hidden use:preservePanel={panelTarget}></span>
 			<Drawer
 				show={true}
 				ariaLabel={$i18n.t('Tabs')}
@@ -2819,7 +3112,7 @@
 				swipeSide={$mobile ? 'right' : undefined}
 				className="min-h-[100dvh] !bg-base-0 dark:!bg-base-900"
 			>
-				<div use:preservePanel bind:this={panelTarget} class="h-[100dvh] flex flex-col"></div>
+				<div bind:this={panelTarget} class="h-[100dvh] flex flex-col"></div>
 			</Drawer>
 		{/if}
 	</MobileSwipePanel>

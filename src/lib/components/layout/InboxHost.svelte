@@ -38,24 +38,28 @@
 	export const select = async (item: InboxItem) => {
 		const current = await inboxRequest<InboxItem>(`/${encodeURIComponent(item.id)}`, 'PATCH');
 		if (!alive) return;
-		if (!current.resource_type) {
-			panel?.refresh();
-			return;
+		if (!current.resource_type) return;
+		const state = $mobile ? {} : { inbox: $page.state.inbox, inboxUserId: $page.state.inboxUserId };
+		if ($mobile) {
+			close();
+			showSidebar.set(false);
 		}
-		const state = { inbox: $page.state.inbox, inboxUserId: $page.state.inboxUserId };
-		if ($mobile) showSidebar.set(false);
-		if (current.object_type === 'comment' && current.resource_type === 'chat') {
+		if (
+			current.object_type === 'comment' &&
+			(current.resource_type === 'chat' || current.resource_type === 'canvas')
+		) {
 			await goto(
 				commentLink({
 					id: current.object_id!,
-					resource_type: 'chat',
+					resource_type: current.resource_type,
 					resource_id: current.resource_id!,
 					target_type: current.data.target_type ?? null,
 					target_id: current.data.target_id ?? null
 				}),
 				{ state }
 			);
-			showTabs.set({ tab: 'comments', comment_id: current.object_id! });
+			if (current.resource_type === 'chat')
+				showTabs.set({ tab: 'comments', comment_id: current.object_id! });
 		} else if (current.object_type === 'comment') {
 			comments = {
 				resource_type: current.resource_type as CommentsRequest['resource_type'],
@@ -78,7 +82,8 @@
 			);
 		else if (current.resource_type === 'calendar')
 			await goto(`/calendar?event=${encodeURIComponent(current.object_id!)}`, { state });
-		void refresh();
+		else if (current.resource_type === 'task')
+			await goto(`/tasks/${encodeURIComponent(current.resource_id!)}`, { state });
 	};
 	onMount(() => {
 		if ($page.state.inbox && $page.state.inboxUserId !== $user?.id)

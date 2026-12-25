@@ -1,7 +1,8 @@
 <script lang="ts">
+	import { getAccessToken } from '$lib/stores/session';
 	import { toast } from 'svelte-sonner';
 	import { tick, getContext, onMount, onDestroy } from 'svelte';
-	import { config, settings } from '$lib/stores';
+	import { config, mobile, settings } from '$lib/stores';
 	import { blobToFile, calculateSHA256, extractCurlyBraceWords } from '$lib/utils';
 
 	import { transcribeAudio } from '$lib/apis/audio';
@@ -195,7 +196,7 @@
 			}
 
 			const res = await transcribeAudio(
-				localStorage.token,
+				getAccessToken(),
 				file,
 				$settings?.audio?.stt?.language
 			).catch((error) => {
@@ -348,7 +349,9 @@
 						}
 
 						await tick();
-						document.getElementById('chat-input')?.focus({ preventScroll: true });
+						if (!$mobile) {
+							document.getElementById('chat-input')?.focus({ preventScroll: true });
+						}
 
 						// Restart the inactivity timeout
 						timeoutId = setTimeout(() => {
@@ -456,9 +459,18 @@
 		}
 	};
 
+	// The audio only exists in memory until the recording is stopped, so leaving the page loses it.
+	const handleBeforeUnload = (event: BeforeUnloadEvent) => {
+		if (recording) {
+			event.preventDefault();
+			event.returnValue = '';
+		}
+	};
+
 	onMount(() => {
 		window.addEventListener('keydown', handleKeyDown);
 		document.addEventListener('visibilitychange', handleVisibilityChange);
+		window.addEventListener('beforeunload', handleBeforeUnload);
 
 		// listen to width changes
 		resizeObserver = new ResizeObserver(() => {
@@ -478,6 +490,7 @@
 	onDestroy(() => {
 		window.removeEventListener('keydown', handleKeyDown);
 		document.removeEventListener('visibilitychange', handleVisibilityChange);
+		window.removeEventListener('beforeunload', handleBeforeUnload);
 		stopRecording();
 		releaseWakeLock();
 		closeAudioContext();
@@ -490,6 +503,7 @@
 <div
 	bind:this={containerElement}
 	bind:clientWidth={containerWidth}
+	data-voice-recording
 	class="flex items-center gap-3 overflow-hidden rounded-3xl border border-base-200/60 bg-base-0/80 px-2 py-2 shadow-[0_6px_24px_-4px_rgba(0,0,0,0.1)] backdrop-blur-md dark:border-base-800/40 dark:bg-[color-mix(in_oklab,var(--color-base-850)_55%,var(--color-base-900))]/90 {className}"
 >
 	<button

@@ -7,7 +7,7 @@
 	import Spinner from '$lib/components/common/Spinner.svelte';
 	import EllipsisHorizontal from '$lib/components/icons/EllipsisHorizontal.svelte';
 	import ArrowPath from '$lib/components/icons/ArrowPath.svelte';
-	import Activity from '$lib/components/icons/Activity.svelte';
+	import SettingsAlt from '$lib/components/icons/SettingsAlt.svelte';
 	import Cog6 from '$lib/components/icons/Cog6.svelte';
 	import Folder from '$lib/components/icons/Folder.svelte';
 	import Stop from '$lib/components/icons/Stop.svelte';
@@ -21,6 +21,7 @@
 	export let onRestart: (() => void) | null = null;
 	export let onStop: (() => void) | null = null;
 	export let onStart: (() => void) | null = null;
+	/** Opens the instance's Settings: system info, sessions and Git accounts. */
 	export let onInfo: (() => void) | null = null;
 	export let onFiles: (() => void) | null = null;
 	export let onSettings: (() => void) | null = null;
@@ -88,7 +89,7 @@
 				{#if !checking && running}
 					{#if onInfo}
 						<button type="button" class={item} on:click={(e) => run(e, onInfo)}
-							><Activity className="size-3.5" />{$i18n.t('System info')}</button
+							><SettingsAlt className="size-3.5" />{$i18n.t('Settings')}</button
 						>
 					{/if}
 					{#if onFiles}
