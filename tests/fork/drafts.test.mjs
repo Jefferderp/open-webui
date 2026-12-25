@@ -1,6 +1,5 @@
-// node --experimental-strip-types --test tests/fork/drafts.test.mjs
 import assert from 'node:assert/strict';
-import test from 'node:test';
+import { test } from 'vitest';
 import { draftSync, draftKey } from '../../src/lib/components/chat/drafts.ts';
 
 test('only enabled, personal and fully loaded surfaces can start synchronization', () => {

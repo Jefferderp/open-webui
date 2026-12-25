@@ -91,12 +91,8 @@ jobs:
           python -m pip install build uv
           python -m build --wheel
           test -f "dist/open_webui-${VERSION}-py3-none-any.whl"
-      - name: Test fork navigation, queue controls, pinning and sidebar activity
-        run: |
-          node_modules/.bin/vitest run --pool=forks --poolOptions.forks.singleFork \
-            src/lib/components/chat/queueControls.test.ts src/lib/components/layout/chatPin.test.ts \
-            src/lib/components/chat/Tabs/navigation.test.ts src/lib/components/chat/Placeholder/folderChat.test.ts
-          node --experimental-strip-types --test tests/fork/*.test.mjs
+      - name: Test frontend including fork features
+        run: node_modules/.bin/vitest run --pool=forks --poolOptions.forks.singleFork
       - name: Exercise pip upgrade from matching upstream and test installed package
         run: |
           uv venv --seed .smoke

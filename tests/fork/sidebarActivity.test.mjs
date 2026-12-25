@@ -1,5 +1,4 @@
-// node --experimental-strip-types --test tests/fork/sidebarActivity.test.mjs
-import test from 'node:test';
+import { test, vi } from 'vitest';
 import assert from 'node:assert/strict';
 import { get, writable } from 'svelte/store';
 import {
@@ -148,17 +147,20 @@ test('reconnect reconciles only loaded ids, stale responses cannot cross account
 	store.configure(null);
 });
 
-test('clock starts on first generating row only, releases last timer and formats elapsed time', (t) => {
-	const timer = t.mock.method(globalThis, 'setInterval', () => 42);
-	const clear = t.mock.method(globalThis, 'clearInterval', () => {});
-	assert.equal(timer.mock.callCount(), 0);
-	const first = clock.subscribe(() => {}),
-		second = clock.subscribe(() => {});
-	assert.equal(timer.mock.callCount(), 1);
-	first();
-	assert.equal(clear.mock.callCount(), 0);
-	second();
-	assert.equal(clear.mock.callCount(), 1);
+test('clock starts on first generating row only, releases last timer and formats elapsed time', () => {
+	vi.useFakeTimers();
+	try {
+		assert.equal(vi.getTimerCount(), 0);
+		const first = clock.subscribe(() => {});
+		const second = clock.subscribe(() => {});
+		assert.equal(vi.getTimerCount(), 1);
+		first();
+		assert.equal(vi.getTimerCount(), 1);
+		second();
+		assert.equal(vi.getTimerCount(), 0);
+	} finally {
+		vi.useRealTimers();
+	}
 	assert.equal(elapsed(123, 198), '1:15');
 	assert.equal(elapsed(200, 198), '0:00');
 });
