@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import logging
 import time
 import weakref
 from datetime import timedelta
@@ -99,6 +100,20 @@ async def _build_request(source: Request, user_id: str, *, internal: bool) -> Re
     return request
 
 
+async def notify_queue_change(chat_id: str, user_id: str, message_id: str) -> None:
+    # Notify only the owner's clients. The database commit is authoritative, even if a socket fails.
+    from open_webui.socket.main import sio
+
+    try:
+        await sio.emit(
+            'events',
+            {'chat_id': chat_id, 'message_id': message_id, 'data': {'type': 'chat:reload'}},
+            room=f'user:{user_id}',
+        )
+    except Exception:
+        logging.getLogger(__name__).exception('Failed to notify queue change for chat %s', chat_id)
+
+
 async def queue_user_message(
     request: Request, chat_id: str, user: UserModel, user_message: dict, parent_id: str
 ) -> bool:
@@ -121,6 +136,8 @@ async def queue_user_message(
                 or (reply.get('done') is False and await has_active_tasks(request.app.state.redis, chat_id))
             ):
                 return False
+            # Same-second writes and partial saves can reorder childrenIds. Allocate under the DB lock.
+            position = max((_queue_position(item) for item in messages.values()), default=0) + 1
             message = {
                 'id': user_message['id'],
                 'parentId': parent_id,
@@ -131,7 +148,7 @@ async def queue_user_message(
                 'model': reply.get('model'),
                 'user_id': user.id,
                 'user': {'id': user.id, 'name': user.name},
-                'meta': {'status': 'pending'},
+                'meta': {'status': 'pending', 'queue_position': position},
                 'timestamp': int(time.time()),
             }
             reply.setdefault('childrenIds', []).append(message['id'])
@@ -140,7 +157,13 @@ async def queue_user_message(
             await ChatMessages.upsert_message(
                 parent_id, chat_id, reply.get('user_id') or chat.user_id, reply, db=session
             )
+    await notify_queue_change(chat_id, user.id, message['id'])
     return True
+
+
+def _queue_position(message: dict) -> int:
+    value = (message.get('meta') or {}).get('queue_position')
+    return value if isinstance(value, int) else 0
 
 
 def is_read_while_working(meta: dict) -> bool:
@@ -161,6 +184,8 @@ async def get_queued_messages(chat_id: str, user_id: str, reply_id: str) -> list
         if message.get('role') == 'user'
         and message.get('parentId') == reply_id
         and (message.get('meta') or {}).get('status') == 'pending'
+        # Only inter-agent messages may steer a running agent. User prompts wait for completion.
+        and message['meta'].get('internal') is True
         and is_read_while_working(message['meta'])
     ]
     # What the user wrote stays apart from what another chat sent.
@@ -308,6 +333,9 @@ async def process_pending_internal_messages(
             if not pending:
                 return
 
+            # Older installations have no position; retain the saved order for those rows.
+            if (pending[0].get('meta') or {}).get('internal') is not True:
+                pending.sort(key=lambda item: ((item.get('meta') or {}).get('internal') is True, _queue_position(item)))
             first = pending[0]
             first_meta = first.get('meta') or {}
             kind = first_meta['type'] if first_meta.get('internal') is True else 'queued'
@@ -318,14 +346,8 @@ async def process_pending_internal_messages(
                 if timer_run:
                     run = {**run, **timer_run, 'chat_context': timer_run.get('chat_context')}
             model_id = first.get('model') or run['model_id']
-            if kind == 'timer':
+            if kind in ('timer', 'queued'):
                 batch = [first]
-            elif kind == 'queued':
-                batch = [
-                    message
-                    for message in pending
-                    if message.get('parentId') == parent_id and (message.get('meta') or {}).get('internal') is not True
-                ]
             else:
                 batch = [
                     message
@@ -418,6 +440,9 @@ async def process_pending_internal_messages(
                     if file.get('id') in branch_file_ids and file not in held_files
                 ]
                 run = {**run, 'files': chat_files}
+                machine = next((machine_id_of(f) for f in held_files if f.get('type') == 'filesystem'), None)
+                if machine:
+                    run['machine_id'] = machine
             assistant_message = {
                 'id': assistant_message_id,
                 'parentId': user_message_id,
@@ -428,6 +453,21 @@ async def process_pending_internal_messages(
                 'model': model_id,
                 'timestamp': int(time.time()),
             }
+
+            # Transfer the unconsumed siblings atomically. A second completion for the old
+            # reply can no longer claim one, and reopened clients see them on the new reply.
+            moved = []
+            if kind == 'queued':
+                for item in pending[1:]:
+                    if item.get('parentId') != first.get('parentId') or (item.get('meta') or {}).get('internal'):
+                        continue
+                    item['parentId'] = assistant_message_id
+                    moved.append(item['id'])
+                if moved:
+                    original = messages.get(first.get('parentId'))
+                    if original:
+                        original['childrenIds'] = [mid for mid in original.get('childrenIds', []) if mid not in moved]
+                    assistant_message['childrenIds'] = moved
 
             if parent_id and parent_id in messages:
                 parent_children = [
@@ -442,23 +482,15 @@ async def process_pending_internal_messages(
 
             if removed_ids:
                 await ChatMessages.delete_message_ids_by_chat_id(parent_chat_id, removed_ids, db=session)
-            for message_id in dict.fromkeys((first.get('parentId'), parent_id, user_message_id, assistant_message_id)):
+            for message_id in dict.fromkeys(
+                (first.get('parentId'), parent_id, user_message_id, assistant_message_id, *moved)
+            ):
                 if message_id in messages:
                     await ChatMessages.upsert_message(
                         message_id, parent_chat_id, user_id, messages[message_id], db=session
                     )
 
-        from open_webui.socket.main import sio
-
-        await sio.emit(
-            'events',
-            {
-                'chat_id': parent_chat_id,
-                'message_id': assistant_message_id,
-                'data': {'type': 'chat:reload'},
-            },
-            room=f'user:{user.id}',
-        )
+        await notify_queue_change(parent_chat_id, user.id, assistant_message_id)
 
         chat_context = copy.deepcopy(run.get('chat_context') or {})
         # Runs saved before chat_context was introduced only have the assembled prompt.

@@ -700,7 +700,7 @@
 			if (!$voiceCall) messageInput?.focus({ preventScroll: true });
 		}
 		const last = history.currentId ? history.messages[history.currentId] : null;
-		if (last?.role === 'assistant' && !last.done) {
+		if (last?.role === 'assistant' && !last.done && !usesBackendQueue()) {
 			chatRequestQueues.update((queues) => ({
 				...queues,
 				[$chatId]: [
@@ -3767,7 +3767,7 @@
 		if (
 			(lastMessage?.role === 'assistant' &&
 				!lastMessage.done &&
-				!usesBackendQueue(queue.flatMap((m) => m.files ?? []))) ||
+				!usesBackendQueue()) ||
 			queue.some((m) =>
 				(m.files ?? []).some((file) => ['uploading', 'error'].includes(file.status))
 			)
@@ -3776,50 +3776,36 @@
 		}
 
 		processingQueueChats.add(targetChatId);
-		const boundary = queue.findIndex((entry) =>
-			entry.files.some((file: any) => file.type === 'filesystem')
-		);
-		const queuedMessages =
-			embedded || boundary === 0
-				? queue.slice(0, 1)
-				: boundary < 0
-					? [...queue]
-					: queue.slice(0, boundary);
-		const queuedMessageIds = new Set(queuedMessages.map((m) => m.id));
+		const item = queue[0];
 		try {
-			const combinedPrompt = queuedMessages.map((m) => m.prompt).join('\n\n');
-			const combinedFiles = queuedMessages.flatMap((m) => m.files);
-
 			chatRequestQueues.update((q) => ({
 				...q,
-				[targetChatId]: (q[targetChatId] ?? []).filter((m) => !queuedMessageIds.has(m.id))
+				[targetChatId]: (q[targetChatId] ?? []).filter((m) => m.id !== item.id)
 			}));
-
-			await submitPrompt(combinedPrompt, combinedFiles);
+			const result = await submitPrompt(item.prompt, item.files);
+			if (result?.status === 'rejected' || result?.status === 'deferred') {
+				throw new Error('Message not submitted. Retry from the queue.');
+			}
 		} catch (error) {
-			console.error(error);
 			chatRequestQueues.update((q) => ({
 				...q,
-				[targetChatId]: [
-					...queuedMessages.map((entry) => ({ ...entry, error: String(error) })),
-					...(q[targetChatId] ?? [])
-				]
+				[targetChatId]: [{ ...item, error: String(error) }, ...(q[targetChatId] ?? [])]
 			}));
 		} finally {
 			processingQueueChats.delete(targetChatId);
 		}
+		// Flush pre-chat drafts to the server individually once a saved chat ID exists.
+		if (usesBackendQueue() && $chatRequestQueues[targetChatId]?.length) {
+			await processNextInQueue(targetChatId);
+		}
 	};
 
-	// The backend queues messages sent to your own saved chat while a reply runs; the reply ends at its next
-	// step and they are answered next. Files on a machine stay in this browser's queue.
-	const usesBackendQueue = (messageFiles: any[] = []) =>
+	const usesBackendQueue = () =>
 		($settings?.enableMessageQueue ?? true) &&
 		!$temporaryChat &&
 		!!$chatId &&
 		!isTemporaryChatId($chatId) &&
-		(chat?.user_id ?? $user?.id) === $user?.id &&
-		!messageFiles.some((file) => file.type === 'filesystem');
-
+		(chat?.user_id ?? $user?.id) === $user?.id;
 	// Messages the backend queued under the reply shown, listed with the browser's queue.
 	$: backendQueue = (
 		(history.currentId ? history.messages[history.currentId]?.childrenIds : null) ?? []
@@ -3830,7 +3816,8 @@
 				message?.role === 'user' &&
 				message.meta?.status === 'pending' &&
 				message.meta?.internal !== true
-		);
+		)
+		.sort((a: any, b: any) => (a.meta.queue_position ?? 0) - (b.meta.queue_position ?? 0));
 	$: messageQueue = [
 		...backendQueue.map((message: any) => ({
 			id: message.id,
@@ -3873,7 +3860,11 @@
 			}));
 			await stopResponse(false);
 			await tick();
-			await submitPrompt(item.prompt, item.files);
+			if ($chatId !== targetChatId) throw new Error('Chat changed before submission.');
+			const result = await submitPrompt(item.prompt, item.files);
+			if (result?.status === 'rejected' || result?.status === 'deferred') {
+				throw new Error('Message not submitted. Retry from the queue.');
+			}
 		} catch (error) {
 			toast.error(String(error));
 			chatRequestQueues.update((q) => ({
@@ -4359,7 +4350,7 @@
 			!bridgeRequest &&
 			lastMessage?.role === 'assistant' &&
 			(lastMessage.done === false || backendQueue.length > 0) &&
-			usesBackendQueue(_files);
+			usesBackendQueue();
 
 		// Create user message
 		let userMessageId = bridgeRequest?.userMessageId ?? uuidv4();
@@ -4931,6 +4922,11 @@
 			(files.length > 0 && files.some((file) => ['uploading', 'error'].includes(file.status)))
 		) {
 			if (bridgeRequest) return { status: 'deferred' };
+			if (usesBackendQueue()) {
+				// Do not present an unuploaded browser File as a durable queued message.
+				toast.error('Finish or remove incomplete uploads before sending.');
+				return { status: 'rejected' };
+			}
 			chatRequestQueues.update((q) => ({
 				...q,
 				[$chatId]: [...(q[$chatId] ?? []), { id: uuidv4(), prompt: userPrompt, files }]
@@ -4950,7 +4946,7 @@
 				)
 			: lastMessage && lastMessage.role === 'assistant' && !lastMessage.done;
 
-		if (isGenerating && (bridgeRequest || !usesBackendQueue(files))) {
+		if (isGenerating && (bridgeRequest || !usesBackendQueue())) {
 			if (bridgeRequest) return { status: 'deferred' };
 			if ($settings?.enableMessageQueue ?? true) {
 				// Enqueue the request
@@ -5471,7 +5467,7 @@
 		);
 		const sentMessage = history.messages[userMessage.id];
 		if (res?.queued && sentMessage) {
-			// Queued for the running reply, which ends at its next step; the answer arrives with a chat reload.
+			// The server starts this message after the running reply finishes.
 			for (const id of placeholderIds) delete history.messages[id];
 			sentMessage.childrenIds = sentMessage.childrenIds.filter(
 				(id: string) => !placeholderIds.includes(id)

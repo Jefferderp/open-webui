@@ -2472,10 +2472,6 @@
 														const suggestionsContainerElement =
 															document.getElementById('suggestions-container');
 
-														if (e.key === 'Escape') {
-															stopResponse();
-														}
-
 														if (prompt === '' && e.key == 'ArrowUp') {
 															e.preventDefault();
 

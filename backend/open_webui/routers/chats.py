@@ -1772,6 +1772,7 @@ async def delete_chat_message_by_id(
             detail=ERROR_MESSAGES.ACCESS_PROHIBITED,
         )
 
+    removed = ((chat.chat or {}).get('history', {}).get('messages', {})).get(message_id) or {}
     chat = await Chats.delete_message_from_chat_by_id_and_message_id(id, message_id)
     if not chat:
         raise HTTPException(
@@ -1779,6 +1780,10 @@ async def delete_chat_message_by_id(
             detail=ERROR_MESSAGES.ACCESS_PROHIBITED,
         )
 
+    if (removed.get('meta') or {}).get('status') == 'pending':
+        from open_webui.utils.subagents import notify_queue_change
+
+        await notify_queue_change(id, chat.user_id, message_id)
     await publish_event(
         request,
         EVENTS.MESSAGE_DELETED,

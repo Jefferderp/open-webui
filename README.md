@@ -1,3 +1,16 @@
+# UNMAINTAINED — unofficial Open WebUI fork
+
+> [!WARNING]
+> **No support, security updates or upstream sync promised.** This is a personal fork, not an official release. For a maintained installation use [upstream Open WebUI](https://github.com/open-webui/open-webui).
+
+Based on **0.13.5**. Escape no longer stops chat generation. The Stop button remains. Saved personal chats queue messages on the server, one per turn in submission order, even with the browser closed. No new database tables.
+
+**[Install from pip or roll back](MIGRATION.md)** · [Wheel releases](https://github.com/Jefferderp/open-webui-queue/releases) · [Builds](https://github.com/Jefferderp/open-webui-queue/actions/workflows/queue-release.yml)
+
+The `queue` branch is the fork. Increment `FORK_VERSION` before pushing a release. Actions builds the wheel, tests the upgrade from upstream and publishes each new version once to GitHub Releases, never to PyPI. The original README below describes upstream, not how to install this fork.
+
+---
+
 <h2>Open WebUI</h2>
 
 <p>Open WebUI is <a href="https://docs.openwebui.com/"><strong>a home for AI</strong></a>: an extensible, easy-to-use, self-hosted platform built to run entirely offline. Connect local models through Ollama, use OpenAI-compatible APIs for local and cloud models, or add agents through <a href="https://docs.openwebui.com/features/open-terminal/agents">Agent Client Protocol (ACP)</a>.</p>

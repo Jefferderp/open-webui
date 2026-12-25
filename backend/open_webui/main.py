@@ -1610,13 +1610,8 @@ async def chat_completion(
                     ):
                         from open_webui.utils.subagents import queue_user_message
 
-                        # A reply in this chat is still running: it takes this message at its next step.
+                        # A pending message belongs to the server until its own turn starts.
                         if await queue_user_message(request, chat_id, user, user_message, parent_id):
-                            if user_message.get('parentId') != parent_id:
-                                event_emitter = await get_event_emitter(
-                                    {**metadata, 'message_id': user_message['id']}, update_db=False
-                                )
-                                await event_emitter({'type': 'chat:reload'})
                             return {'status': True, 'queued': True, 'chat_id': chat_id}
                     if assistant_message_id:
                         message = await Chats.get_message_by_id_and_message_id(chat_id, assistant_message_id)

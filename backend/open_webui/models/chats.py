@@ -1160,6 +1160,10 @@ class ChatTable:
         for deleted_id in deleted_ids:
             messages.pop(deleted_id, None)
 
+        # Deleting a queued draft must not select another pending sibling as the active branch.
+        if (message.get('meta') or {}).get('status') == 'pending' and history.get('currentId') in messages:
+            return deleted_ids
+
         current_id = parent_id
         child_ids = (
             [child_id for child_id, child in messages.items() if child.get('parentId') is None]

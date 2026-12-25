@@ -1,0 +1,86 @@
+"""Run in a fresh process against the wheel (or PYTHONPATH=backend)."""
+import asyncio
+import os
+import tempfile
+import unittest
+from types import SimpleNamespace as NS
+from unittest.mock import AsyncMock, patch
+from uuid import uuid4
+
+_tmp = tempfile.TemporaryDirectory()
+os.environ.update(DATA_DIR=_tmp.name, DATABASE_URL=f'sqlite:///{_tmp.name}/webui.db',
+                  OFFLINE_MODE='true', WEBUI_SECRET_KEY=str(uuid4()), REDIS_URL='')
+
+from open_webui.internal.db import get_async_db
+from open_webui.models.chats import Chat, Chats
+from open_webui.models.chat_messages import ChatMessages
+from open_webui.utils import subagents as queue
+from open_webui.socket.main import sio
+
+
+class QueueTest(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.chat = str(uuid4())
+        self.user = NS(id='owner', name='Owner', role='user')
+        self.handler = AsyncMock()
+        self.request = NS(app=NS(state=NS(redis=None, CHAT_COMPLETION_HANDLER=self.handler)), state=NS())
+        async with get_async_db() as db:
+            db.add(Chat(id=self.chat, user_id=self.user.id, chat={}, title='test', current_message_id='r',
+                        created_at=1, updated_at=1))
+            await db.commit()
+        await ChatMessages.upsert_message('r', self.chat, self.user.id, {
+            'id': 'r', 'role': 'assistant', 'model': 'test', 'content': 'answer', 'done': False,
+            'childrenIds': [], 'timestamp': 1,
+        })
+        self.emit = self.enterContext(patch.object(sio, 'emit', new_callable=AsyncMock))
+        self.enterContext(patch.object(queue, 'has_active_tasks', AsyncMock(return_value=True)))
+        self.enterContext(patch.object(queue.Users, 'get_user_by_id', AsyncMock(return_value=self.user)))
+        self.enterContext(patch.object(queue, '_build_request', AsyncMock(return_value=self.request)))
+
+    async def enqueue(self, key, user=None):
+        return await queue.queue_user_message(self.request, self.chat, user or self.user, {
+            'id': key, 'parentId': 'r', 'content': key, 'files': [{'id': key, 'type': 'doc'}],
+        }, 'r')
+
+    async def test_fifo_and_duplicate_completion(self):
+        for key in ['z', 'a', 'b']:
+            self.assertTrue(await self.enqueue(key))
+        reply = 'r'
+        for index, key in enumerate(['z', 'a', 'b']):
+            await ChatMessages.upsert_message(reply, self.chat, self.user.id, {'done': True})
+            async def finish():
+                await queue.process_pending_internal_messages(
+                    self.request, self.chat, self.user.id, {'model_id': 'test'}, reply_id=reply
+                )
+            await asyncio.gather(finish(), finish())
+            self.assertEqual(self.handler.await_count, index + 1)
+            form = self.handler.await_args.args[1]
+            self.assertEqual(form['user_message']['content'], key)
+            self.assertEqual(form['user_message']['files'], [{'id': key, 'type': 'doc'}])
+            self.assertEqual(form['parent_id'], reply)
+            reply = form['id']
+            rows = await ChatMessages.get_messages_map_by_chat_id(self.chat)
+            self.assertEqual(rows[reply]['childrenIds'], ['z', 'a', 'b'][index + 1:])
+
+    async def test_delete_preserves_running_reply(self):
+        await self.enqueue('first')
+        await self.enqueue('second')
+        await Chats.delete_message_from_chat_by_id_and_message_id(self.chat, 'first')
+        async with Chats._chat_transaction(self.chat) as (_, chat):
+            self.assertEqual(chat.current_message_id, 'r')
+        rows = await ChatMessages.get_messages_map_by_chat_id(self.chat)
+        self.assertEqual(rows['r']['childrenIds'], ['second'])
+
+    async def test_no_mid_turn_steering(self):
+        await self.enqueue('one')
+        self.assertEqual(await queue.get_queued_messages(self.chat, self.user.id, 'r'), [])
+
+    async def test_saved_across_sessions_and_notified(self):
+        self.assertFalse(await self.enqueue('other', NS(id='other')))
+        self.assertTrue(await self.enqueue('hello'))
+        rows = await ChatMessages.get_messages_map_by_chat_id(self.chat)
+        self.assertEqual(rows['r']['childrenIds'], ['hello'])
+        self.assertEqual(rows['hello']['meta']['status'], 'pending')
+        self.emit.assert_awaited_once()
+        self.assertEqual(self.emit.await_args.kwargs['room'], 'user:owner')
+        self.assertEqual(self.emit.await_args.args[1]['data']['type'], 'chat:reload')

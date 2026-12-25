@@ -6170,9 +6170,12 @@ async def streaming_chat_response_handler(response, ctx):
                     if final_answer_requested:
                         await emit_message_error(round_error or 'The provider requested tools after tool use stopped.')
                         break
-                    # The user sent a message meanwhile: stop here, and it is answered next with these results.
-                    if is_saved_chat_id(metadata.get('chat_id')) and await ChatMessages.has_queued_message(
-                        metadata['chat_id'], metadata['message_id']
+                    # A user's queued next turn must not truncate this tool loop.
+                    if is_saved_chat_id(metadata.get('chat_id')) and any(
+                        meta.get('internal') is True and meta.get('type') == 'message'
+                        for meta in await ChatMessages.get_pending_message_metas(
+                            metadata['chat_id'], metadata['message_id']
+                        )
                     ):
                         break
 
