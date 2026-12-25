@@ -1240,6 +1240,15 @@ class ChatTable:
 
         parent_id = message.get('parentId')
         child_ids = [child_id for child_id in (message.get('childrenIds') or []) if child_id in messages]
+        if preserve_queue:
+            # Legacy DELETE has no revision token. Check the actual deletion set
+            # under the chat lock, including a reply's pending children.
+            for mid in (message_id, *child_ids):
+                meta = messages[mid].get('meta') or {}
+                if meta.get('status') == 'pending' and meta.get('queue_revision'):
+                    from fastapi import HTTPException
+
+                    raise HTTPException(409, 'Queued message changed. Refresh and remove it from the queue.')
         grandchild_ids = [
             grandchild_id
             for child_id in child_ids
@@ -1521,6 +1530,8 @@ class ChatTable:
     async def delete_message_from_chat_by_id_and_message_id(
         self, id: str, message_id: str, *, preserve_queue: bool = True
     ) -> ChatModel | None:
+        from fastapi import HTTPException
+
         try:
             async with self._chat_transaction(id) as (session, chat_item):
                 if chat_item is None:
@@ -1556,6 +1567,8 @@ class ChatTable:
                 updated_chat = ChatModel.model_validate(chat_item).model_copy(update={'chat': chat})
 
             return updated_chat
+        except HTTPException:
+            raise
         except Exception:
             return None
 

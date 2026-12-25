@@ -272,6 +272,42 @@ class QueueTest(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(notifications, [1])
 
+    async def test_legacy_delete_cannot_discard_a_newer_queue_edit(self):
+        from fastapi import FastAPI
+        from httpx import ASGITransport, AsyncClient
+        from open_webui.routers import chats as routes
+
+        await self.enqueue('a')
+        await self.enqueue('b')
+        # Freeze the route's permission snapshot before the second browser edits.
+        stale = await Chats.get_chat_by_id(self.chat)
+        await self.manage('edit', ['a', 'b'], message_id='a', expected_content='a', content='new text')
+        before = await ChatMessages.get_messages_map_by_chat_id(self.chat)
+        app = FastAPI()
+        app.include_router(routes.router)
+        app.dependency_overrides[routes.get_verified_user] = lambda: self.user
+        self.emit.reset_mock()
+        with (
+            patch.object(Chats, 'get_chat_by_id', AsyncMock(return_value=stale)),
+            patch.object(routes, 'publish_event', AsyncMock()) as published,
+            patch.object(routes, 'chat_response', AsyncMock(return_value=None)),
+        ):
+            async with AsyncClient(transport=ASGITransport(app=app), base_url='http://test') as client:
+                # Deleting the parent would also remove the edited pending child.
+                for target in ('a', 'r'):
+                    response = await client.delete(f'/{self.chat}/messages/{target}')
+                    self.assertEqual(response.status_code, 409, response.text)
+                    self.assertIn('queue', response.json()['detail'].lower())
+                    self.assertEqual(await ChatMessages.get_messages_map_by_chat_id(self.chat), before)
+            published.assert_not_awaited()
+            self.emit.assert_not_awaited()
+
+    async def test_legacy_delete_with_enhanced_queue_off(self):
+        await self.enqueue('a')
+        await self.manage('edit', ['a'], message_id='a', expected_content='a', content='new text')
+        await Chats.delete_message_from_chat_by_id_and_message_id(self.chat, 'a', preserve_queue=False)
+        self.assertNotIn('a', await ChatMessages.get_messages_map_by_chat_id(self.chat))
+
     async def test_delete_preserves_running_reply(self):
         await self.enqueue('first')
         await self.enqueue('second')
