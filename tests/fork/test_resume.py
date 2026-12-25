@@ -51,6 +51,17 @@ class ResumeTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn('secret', repr((form, self.request.state.chat_context)))
         self.assertEqual(await self.states(), [])
 
+    async def test_pause_before_first_prompt_preserves_run_until_resumed(self):
+        await self.manage('pause', [])
+        await base.ChatMessages.upsert_message('r', self.chat, self.user.id, {'done': True})
+        await base.queue.process_pending_internal_messages(
+            self.request, self.chat, self.user.id, {'model_id': 'test', 'filter_ids': ['f']}, reply_id='r'
+        )
+        self.assertEqual(len(await self.states()), 1)
+        await self.manage('resume', [])
+        self.assertEqual(await self.states(), [])
+        self.handler.assert_not_awaited()
+
     async def test_error_clear_forgets_run(self):
         await self.enqueue('a')
         await base.ChatMessages.upsert_message('r', self.chat, self.user.id, {'done': True, 'error': 'oops'})

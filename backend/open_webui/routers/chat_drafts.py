@@ -77,7 +77,7 @@ async def get_draft(response: Response, identity=Depends(draft_key), db=Depends(
     }
 
 
-async def lock_draft_owner(db, owner, chat_id):
+async def lock_draft_owner(db, owner, chat_id, creating):
     # Start fresh after the request body. Deletion removes view rows BEFORE
     # deleting the parent, so a parent row lock alone can miss its cleanup.
     await db.rollback()
@@ -85,11 +85,20 @@ async def lock_draft_owner(db, owner, chat_id):
     if dialect.name == 'sqlite':
         await db.execute(text('BEGIN IMMEDIATE'))
     elif dialect.name == 'postgresql':
+        # Take the normal UPDATE lock before the user row too, in the same order
+        # as inserts. Only first inserts need to exclude other view writers.
         table = dialect.identifier_preparer.format_table(ChatViewState.__table__)
-        await db.execute(text(f'LOCK TABLE {table} IN SHARE ROW EXCLUSIVE MODE'))
-    if not await db.scalar(select(User.id).where(User.id == owner).with_for_update()):
+        mode = 'SHARE ROW EXCLUSIVE' if creating else 'ROW EXCLUSIVE'
+        await db.execute(text(f'LOCK TABLE {table} IN {mode} MODE'))
+    # Authentication predates the body. Serialize with settings changes and read
+    # the persisted switch, not the request's potentially stale user snapshot.
+    row = (await db.execute(select(User.settings).where(User.id == owner).with_for_update())).one_or_none()
+    if row is None:
         raise HTTPException(404)
-    if chat_id and not await db.scalar(
+    options = ((row.settings or {}).get('ui') or {}).get('fork')
+    if isinstance(options, dict) and options.get('serverDrafts') is False:
+        raise HTTPException(403)
+    if creating and chat_id and not await db.scalar(
         select(Chat.id).where(Chat.id == chat_id, Chat.user_id == owner).with_for_update()
     ):
         raise HTTPException(404)
@@ -108,6 +117,7 @@ async def save_draft(request: Request, identity=Depends(draft_key), db=Depends(g
     state = draft.model_dump(exclude={'version'}, exclude_none=True)
     owner, chat_id = identity
     user_id = f'draft:{owner}'
+    await lock_draft_owner(db, owner, chat_id, creating=not draft.version)
     if len(await uploads(db, owner, state['files'])) != len(draft.files):
         raise HTTPException(422, 'Invalid draft attachments')
     if draft.version:
@@ -123,7 +133,6 @@ async def save_draft(request: Request, identity=Depends(draft_key), db=Depends(g
         if not result.rowcount:
             raise HTTPException(409)
     else:
-        await lock_draft_owner(db, owner, chat_id)
         db.add(ChatViewState(user_id=user_id, chat_id=chat_id, state=state, updated_at=version))
     try:
         await db.commit()

@@ -347,6 +347,12 @@ export const updateUserSettings = async (token: string, settings: object) => {
 		throw error;
 	}
 
+	// Never replace the settings store with defaults on a failed or incomplete save.
+	// In particular a lost opt-out could restart draft sync without consent.
+	const changes = (settings as { ui?: { fork?: Record<string, boolean> } }).ui?.fork;
+	if (!res || (changes && Object.entries(changes).some(([k, v]) => res.ui?.fork?.[k] !== v))) {
+		throw new Error('Settings could not be confirmed. Reload to check your changes.');
+	}
 	return res;
 };
 

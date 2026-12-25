@@ -31,7 +31,8 @@ function snapshot(prompt: string, files: any[]): Draft {
 export function draftSync(
 	request: (body?: Versioned) => Promise<Versioned>,
 	apply: (draft: Draft) => void,
-	warn: (error: unknown) => void
+	warn: (error: unknown, unsavedText?: string) => void,
+	enabled: () => boolean = () => true
 ) {
 	let version = 0;
 	let initialRead: Promise<void> | undefined;
@@ -43,6 +44,12 @@ export function draftSync(
 	let closed = false;
 	let timer: ReturnType<typeof setTimeout>;
 
+	function stop() {
+		clearTimeout(timer);
+		closed = true;
+		pending = null;
+	}
+
 	async function flush(): Promise<void> {
 		clearTimeout(timer);
 		if (writing) return;
@@ -50,16 +57,23 @@ export function draftSync(
 		try {
 			if (pending && !version && initialRead) await initialRead;
 			while (pending) {
+				// A navigation flush can outlive this editor's settings subscription.
+				if (!enabled()) return stop();
 				const draft = pending;
-				version = (await request({ version, ...draft })).version;
+				try {
+					version = (await request({ version, ...draft })).version;
+				} catch (error) {
+					// A rejected upload or oversized edit didn't commit. Drain a newer
+					// snapshot (especially a clear) against the same revision.
+					if (pending !== draft && (error === 422 || error === 413)) continue;
+					throw error;
+				}
 				if (pending === draft) pending = null;
 			}
 		} catch (error) {
-			if (error === 409 || error === 403) {
-				closed = true;
-				pending = null;
-			}
-			warn(error);
+			const unsaved = pending?.prompt;
+			if (error === 409 || error === 403 || error === 401) stop();
+			if (enabled()) warn(error, error === 401 || error === 403 ? undefined : unsaved);
 		} finally {
 			writing = false;
 		}
@@ -76,7 +90,10 @@ export function draftSync(
 	async function read(initial: boolean): Promise<void> {
 		try {
 			const remote = await request();
-			if (remote.version <= version) return;
+			if (remote.version < version) return;
+			// GET resolves live file records. Deletion can shrink the returned
+			// list without changing the revision; never re-add from a late GET.
+			if (remote.version === version && remote.files.length >= current.files.length) return;
 			if (pending || localFiles) {
 				// An empty initial revision matches the blank editor we started from.
 				// Keep the user's typing; CAS still rejects any intervening write.
@@ -90,7 +107,10 @@ export function draftSync(
 			current = snapshot(remote.prompt, remote.files);
 			apply(remote);
 		} catch (error) {
-			if (!closed) warn(error);
+			// An opt-out or account switch can race typing during the initial GET.
+			const active = !closed;
+			if (error === 403 || error === 401) stop();
+			if (active) warn(error);
 		}
 	}
 
@@ -104,8 +124,13 @@ export function draftSync(
 		change(prompt: string, files: any[]) {
 			if (closed) return;
 			const next = snapshot(prompt, files);
+			const blocked = localFiles;
 			localFiles = next.files.length !== files.length;
-			if (JSON.stringify(next) === JSON.stringify(current)) return;
+			if (JSON.stringify(next) === JSON.stringify(current)) {
+				// A local attachment may have suppressed the initial restore or a clear.
+				if (blocked && !localFiles && !pending) return refresh();
+				return;
+			}
 			current = pending = next;
 			clearTimeout(timer);
 			timer = setTimeout(flush, 500);

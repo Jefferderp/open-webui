@@ -22,6 +22,136 @@ test('late failure from an older reply cannot mark the new reply failed', async 
 	assert.equal(get(store).details.get('a').status, 'completed');
 });
 
+const replyEvent = (message_id, type, data) => ({ ...event(type, data), message_id });
+
+async function watchOne(load, chat = { id: 'a' }) {
+	const store = createSidebarActivity(load, writable({}));
+	store.configure('me');
+	store.watch('main', [chat]);
+	await flush();
+	return store;
+}
+
+test('a new activation never ticks the previous completed reply while its snapshot loads', async () => {
+	let row = { message_id: 'old', started: 12, status: 'completed' };
+	const store = await watchOne(async () => ({ a: row }));
+	const chat = { id: 'a', active: true };
+	row = { message_id: 'next', started: 1700000000123, status: 'unfinished' };
+	store.event(replyEvent('next', 'chat:active', { active: true }));
+	assert.notEqual(activityFor(get(store), chat).started, 12);
+	await flush();
+	assert.equal(activityFor(get(store), chat).started, 1700000000.123);
+	store.configure(null);
+});
+
+test('inactive reconciles a missed completion and removes a drained queue from active lists', async () => {
+	let row = { message_id: 'reply', started: 12, status: 'unfinished', queued: 1 };
+	const store = await watchOne(async () => ({ a: row }));
+	const chat = { id: 'a' };
+	store.toggle();
+	assert.deepEqual(filterChats(get(store), [chat]), [chat]);
+	row = { ...row, status: 'completed', queued: 0 };
+	store.event(replyEvent('reply', 'chat:active', { active: false }));
+	await flush();
+	assert.equal(activityFor(get(store), chat, true).status, 'completed');
+	assert.deepEqual(filterChats(get(store), [chat]), []);
+	assert.deepEqual(filterPins(get(store), [{ type: 'chat', chat }]), []);
+	store.configure(null);
+});
+
+test('chat:list carries the user message id, not the cached assistant id', async () => {
+	let row = { message_id: 'old', status: 'failed' };
+	const store = await watchOne(async () => ({ a: row }));
+	row = { message_id: 'new', status: 'unfinished', started: 123 };
+	store.event(replyEvent('prompt', 'chat:list', { chat_id: 'a' }));
+	await flush();
+	assert.equal(activityFor(get(store), { id: 'a', active: true }).started, 123);
+	store.configure(null);
+});
+
+test('replayed completion cannot undo a read; explicit mark unread restores the check', async () => {
+	const store = await watchOne(async () => ({ a: { message_id: 'reply', status: 'unfinished' } }));
+	const done = replyEvent('reply', 'chat:completion', { done: true });
+	const status = () => activityFor(get(store), { id: 'a' }).status;
+	store.event(done);
+	assert.equal(status(), 'completed');
+	store.read('a');
+	store.event(done);
+	assert.equal(status(), null);
+	store.event(event('chat:list', { last_read_at: 0 }));
+	assert.equal(status(), 'completed');
+	store.event(event('chat:list', { last_read_at: 123 }));
+	assert.equal(status(), null);
+	store.configure(null);
+});
+
+test('opening a snapshot completion clears it even if the filtered row was unmounted', async () => {
+	const store = await watchOne(async () => ({ a: { message_id: 'reply', status: 'completed' } }));
+	store.read('a');
+	store.refresh();
+	await flush();
+	assert.equal(activityFor(get(store), { id: 'a' }, true).status, null);
+	store.configure(null);
+});
+
+test('folder refresh after a missed read supersedes the live unread flag', async () => {
+	const chat = { id: 'a', updated_at: 40, last_read_at: 20 };
+	const store = await watchOne(async () => ({ a: { message_id: 'reply', status: 'unfinished' } }), chat);
+	store.event(replyEvent('reply', 'chat:completion', { done: true }));
+	store.watch('main', [{ ...chat, last_read_at: 40 }]);
+	assert.equal(activityFor(get(store), chat).status, null);
+	store.configure(null);
+});
+
+test('a changed native row recovers missed runs without polling unchanged lists', async () => {
+	let loads = 0;
+	const chat = { id: 'a', updated_at: 40 };
+	const store = await watchOne(async () => {
+		loads++;
+		return { a: loads === 1 ? { status: 'failed' } : { status: 'unfinished', started: 42 } };
+	}, chat);
+	const active = { ...chat, active: true, updated_at: 42 };
+	store.watch('main', [active]);
+	await flush();
+	assert.equal(activityFor(get(store), active).started, 42);
+	store.watch('main', [{ ...active }]);
+	await flush();
+	assert.equal(loads, 2);
+	store.configure(null);
+});
+
+test('a native stop without an updated_at change still recovers a missed terminal event', async () => {
+	let row = { message_id: 'a1', status: 'unfinished', started: 42 };
+	const chat = { id: 'a', updated_at: 42, active: true };
+	const store = await watchOne(async () => ({ a: row }), chat);
+	row = { ...row, status: 'failed' };
+	store.watch('main', [{ ...chat, active: false }]);
+	await flush();
+	assert.equal(activityFor(get(store), { id: 'a' }).status, 'failed');
+	store.configure(null);
+});
+
+test('completion racing a queue refresh does not lose the queue or overwrite the completion', async () => {
+	let resolve;
+	let calls = 0;
+	const row = { message_id: 'reply', status: 'unfinished' };
+	const store = await watchOne(async () => {
+		calls++;
+		if (calls === 1) return { a: row };
+		if (calls === 2) return new Promise((finish) => (resolve = finish));
+		return { a: { ...row, status: 'completed', queued: 2 } };
+	});
+	store.event(event('chat:queue:changed'));
+	await flush();
+	store.event(replyEvent('reply', 'chat:completion', { done: true }));
+	resolve({ a: { ...row, queued: 2 } });
+	await flush();
+	const detail = activityFor(get(store), { id: 'a' });
+	assert.equal(detail.status, 'completed');
+	assert.equal(detail.queued, 2);
+	store.configure(null);
+});
+
 const chats = [
 	{ id: 'a', active: true },
 	{ id: 'b' },

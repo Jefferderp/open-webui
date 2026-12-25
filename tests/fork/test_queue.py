@@ -55,6 +55,85 @@ class QueueTest(unittest.IsolatedAsyncioTestCase):
             self.request, self.chat, self.user.id, {'model_id': 'test'}, reply_id='r'
         )
 
+    async def test_normal_send_from_stale_client_respects_paused_reply(self):
+        await self.finish()
+        await self.manage('pause', [])
+        message = {'id': 'stale', 'parentId': 'r', 'content': 'followup'}
+        with patch.object(Chats, 'has_chat_access', AsyncMock(return_value=True)):
+            turn = await Chats.insert_chat_turn(self.chat, self.user, message, [{'message_id': 'next', 'model_id': 'test', 'meta': {}, 'modelName': 'test'}])
+        self.assertTrue(turn.get('queued'))
+        messages = await ChatMessages.get_messages_map_by_chat_id(self.chat)
+        self.assertNotIn('next', messages)
+        self.assertEqual(messages['stale']['meta']['status'], 'pending')
+        self.handler.assert_not_awaited()
+        await self.manage('resume', ['stale'])
+        self.handler.assert_awaited_once()
+
+    async def test_empty_pause_survives_completion_and_first_enqueue(self):
+        await self.manage('pause', [])
+        await self.finish()
+        self.assertTrue(await self.enqueue('late'))
+        await self.finish()
+        self.handler.assert_not_awaited()
+        await self.manage('resume', ['late'])
+        self.handler.assert_awaited_once()
+
+    async def test_idle_callback_between_claim_and_run_registration(self):
+        await self.enqueue('first')
+        await self.enqueue('second')
+        await self.finish()
+        first_reply = self.handler.await_args.args[1]['id']
+        with patch.object(queue, 'has_active_runs', AsyncMock(return_value=False)):
+            await queue.process_pending_internal_messages(self.request, self.chat, self.user.id, {'model_id': 'test'})
+        self.assertEqual(self.handler.await_count, 1)
+        rows = await ChatMessages.get_messages_map_by_chat_id(self.chat)
+        self.assertEqual(rows['second']['parentId'], first_reply)
+
+    async def test_remote_edit_invalidates_clear_and_resume(self):
+        from fastapi import HTTPException
+
+        await self.enqueue('a')
+        await self.manage('pause', ['a'])
+        await self.finish()
+        await self.manage('edit', ['a'], message_id='a', expected_content='a', content='edited on phone')
+        for action in ('clear', 'resume'):
+            with self.assertRaises(HTTPException) as stale:
+                await self.manage(action, ['a'], revisions={})
+            self.assertEqual(stale.exception.status_code, 409)
+        self.handler.assert_not_awaited()
+        rows = await ChatMessages.get_messages_map_by_chat_id(self.chat)
+        self.assertEqual(rows['a']['content'], 'edited on phone')
+        await self.manage('resume', ['a'], revisions={'a': rows['a']['meta']['queue_revision']})
+        self.handler.assert_awaited_once()
+
+    async def test_remove_one_rejects_remote_edit_and_keeps_siblings(self):
+        from fastapi import HTTPException
+
+        await self.enqueue('a')
+        await self.enqueue('b')
+        await self.manage('edit', ['a', 'b'], message_id='a', expected_content='a', content='changed')
+        with self.assertRaises(HTTPException) as stale:
+            await self.manage('remove', ['a', 'b'], message_id='a', revisions={})
+        self.assertEqual(stale.exception.status_code, 409)
+        rows = await ChatMessages.get_messages_map_by_chat_id(self.chat)
+        await self.manage('remove', ['a', 'b'], message_id='a', revisions={'a': rows['a']['meta']['queue_revision']})
+        rows = await ChatMessages.get_messages_map_by_chat_id(self.chat)
+        self.assertNotIn('a', rows)
+        self.assertEqual(rows['r']['childrenIds'], ['b'])
+        self.assertEqual(rows['b']['meta']['status'], 'pending')
+
+    async def test_remote_resume_blocks_editor_save(self):
+        from fastapi import HTTPException
+
+        await self.enqueue('a')
+        await self.manage('pause', ['a'])
+        await self.manage('resume', ['a'])
+        with self.assertRaises(HTTPException) as stale:
+            await self.manage('edit', ['a'], message_id='a', expected_content='a', content='draft', require_paused=True)
+        self.assertEqual(stale.exception.status_code, 409)
+        await self.finish()
+        self.assertEqual(self.handler.await_args.args[1]['user_message']['content'], 'a')
+
     async def test_manage_queue(self):
         for key in ['a', 'b']:
             await self.enqueue(key)
@@ -67,7 +146,9 @@ class QueueTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue((await self.manage('pause', ['b', 'a']))['paused'])
         await self.finish()
         self.handler.assert_not_awaited()
-        self.assertFalse((await self.manage('resume', ['b', 'a']))['paused'])
+        rows = await ChatMessages.get_messages_map_by_chat_id(self.chat)
+        revisions = {'b': rows['b']['meta']['queue_revision']}
+        self.assertFalse((await self.manage('resume', ['b', 'a'], revisions=revisions))['paused'])
         self.handler.assert_awaited_once()
         sent = self.handler.await_args.args[1]['user_message']
         self.assertEqual(sent['content'], 'edited')

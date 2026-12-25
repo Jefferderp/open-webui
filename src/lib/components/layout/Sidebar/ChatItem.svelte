@@ -226,6 +226,12 @@
 			}
 			chatSelection.setAnchor(id);
 		}
+		// Preserve range selection above, but leave modified links to the browser on mobile too.
+		if (
+			$settings?.fork?.classicNavigation !== false &&
+			event &&
+			(event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.altKey || event.shiftKey)
+		) return;
 		dispatch('select');
 
 		// Optimistically mark as read in UI when clicked
@@ -286,6 +292,7 @@
 
 		viewedAt = null;
 		lastReadAt = res.last_read_at ?? 0;
+		if ($insights?.enabled) insights.markUnread(id);
 		onReadStateChange(res);
 	};
 

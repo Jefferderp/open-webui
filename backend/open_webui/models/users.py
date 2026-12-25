@@ -870,7 +870,13 @@ class UsersTable:
         self, id: str, updated: dict, db: AsyncSession | None = None
     ) -> UserModel | None:
         async with get_async_db_context(db) as session:
-            user = await session.get(User, id)
+            # Serialize the read/modify/write, even for an unrelated UI patch: a
+            # stale settings blob could otherwise silently re-enable draft sync.
+            if session.get_bind().dialect.name == 'sqlite':
+                # SQLite ignores FOR UPDATE. Acquire a write lock without starting
+                # a nested transaction in an existing request session.
+                await session.execute(update(User).where(User.id == id).values(settings=User.settings))
+            user = await session.get(User, id, populate_existing=True, with_for_update=True)
             if not user:
                 return None
             user_settings = dict(user.settings or {})

@@ -1,8 +1,10 @@
 """Run in a fresh process against the wheel (or PYTHONPATH=backend)."""
 import asyncio
+import gc
 import os
 import tempfile
 import unittest
+import weakref
 from types import SimpleNamespace as NS
 from unittest.mock import AsyncMock, patch
 from uuid import uuid4
@@ -85,6 +87,126 @@ class TitleTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.generated.await_count, 1)
         await self.finish()
         self.assertEqual(await Chats.get_chat_title_by_id(self.chat), 'Answer')
+
+    async def test_initial_task_owned_until_completion(self):
+        started = asyncio.Event()
+        refs = []
+
+        async def delayed(*args):
+            pending = asyncio.get_running_loop().create_future()
+            refs.extend((weakref.ref(asyncio.current_task()), weakref.ref(pending)))
+            started.set()
+            await pending
+            return result('Prompt')
+
+        self.generated.side_effect = delayed
+        await self.start()
+        await asyncio.wait_for(started.wait(), 3)
+        gc.collect()
+        self.assertIsNotNone(refs[0](), 'Initial title task was garbage collected while suspended')
+        refs[1]().set_result(None)
+        await asyncio.wait_for(self.initial_done.wait(), 3)
+        self.assertEqual(await Chats.get_chat_title_by_id(self.chat), 'Prompt')
+        gc.collect()
+        self.assertIsNone(refs[0](), 'Completed title task still retained')
+
+    async def test_initial_title_must_not_drain_next_turn(self):
+        self.request.state.internal = True  # Exclude process_chat's separate idle-run cleanup.
+        with (
+            patch.object(middleware.ChatMessages, 'has_queued_message', AsyncMock(return_value=True)),
+            patch('open_webui.utils.subagents.process_pending_internal_messages', AsyncMock()) as drain,
+        ):
+            await self.start()
+            await asyncio.wait_for(self.initial_done.wait(), 3)
+            drain.assert_not_awaited()
+            await self.finish()
+            drain.assert_awaited_once()
+        self.assertEqual(await Chats.get_chat_title_by_id(self.chat), 'Answer')
+
+    async def test_disable_fork_before_reply_keeps_initial_title(self):
+        await self.start()
+        await asyncio.wait_for(self.initial_done.wait(), 3)
+        current = NS(id=self.user.id, settings=NS(ui={'fork': {'twoStageTitles': False}}))
+        with patch.object(middleware, 'get_verified_user_by_id', AsyncMock(return_value=current)):
+            await self.finish()
+        self.generated.assert_awaited_once()
+        self.assertEqual(await Chats.get_chat_title_by_id(self.chat), 'Prompt')
+
+    async def test_truncated_answer_does_not_consume_refinement(self):
+        await self.start()
+        await asyncio.wait_for(self.initial_done.wait(), 3)
+        self.ctx['assistant_message'] = {'finish_reason': 'length'}
+        await self.finish()
+        self.generated.assert_awaited_once()
+        self.ctx['assistant_message'] = {'finish_reason': 'stop'}
+        await self.finish()
+        self.assertEqual(await Chats.get_chat_title_by_id(self.chat), 'Answer')
+
+    async def test_saved_output_excludes_details_images_and_tools(self):
+        await self.start()
+        await asyncio.wait_for(self.initial_done.wait(), 3)
+        await self.finish(output=[
+            {'type': 'function_call_output', 'output': 'Private tool data'},
+            {'type': 'message', 'content': [
+                {'type': 'output_text', 'text': '<details>Hidden</details>Reply ![image](data:private)'},
+            ]},
+        ])
+        self.assertEqual(self.generated.await_args.args[1]['messages'], [
+            {'role': 'user', 'content': 'Question'}, {'role': 'assistant', 'content': 'Reply'},
+        ])
+
+    async def test_hidden_only_answer_cannot_bypass_content_cleanup(self):
+        await self.start()
+        await asyncio.wait_for(self.initial_done.wait(), 3)
+        await self.finish(output=[{'type': 'message', 'content': [
+            {'type': 'output_text', 'text': '<details>Hidden</details>'},
+        ]}])
+        self.generated.assert_awaited_once()
+        self.assertEqual(await Chats.get_chat_title_by_id(self.chat), 'Prompt')
+
+    async def test_provider_errors_fall_back_and_preserve_prompt(self):
+        self.generated.side_effect = RuntimeError('Provider unavailable')
+        await self.start()
+        await asyncio.wait_for(self.initial_done.wait(), 3)
+        await self.finish()
+        await self.finish()
+        self.assertEqual(self.generated.await_count, 2)
+        self.assertEqual(await Chats.get_chat_title_by_id(self.chat), 'Question')
+        self.emit.assert_awaited_once_with({'type': 'chat:title', 'data': 'Question'})
+
+    async def test_router_uses_selected_model_and_respects_switch(self):
+        self.model['owned_by'] = 'router'
+        selected = {'id': 'selected', 'owned_by': 'openai'}
+        with patch.object(main, 'route_chat_model', AsyncMock(return_value=selected)):
+            for enabled in (True, False):
+                self.initial_done.clear()
+                self.generated.reset_mock()
+                self.generated.side_effect = [result('Prompt'), result('Answer')]
+                self.user.settings.ui = {'fork': {'twoStageTitles': enabled}}
+                await self.start()
+                await asyncio.wait_for(self.initial_done.wait(), 3)
+                await self.finish()
+                calls = [call.args[1] for call in self.generated.await_args_list]
+                self.assertEqual([body['model'] for body in calls], ['selected'] * (2 if enabled else 1))
+                self.assertEqual([m['content'] for m in calls[0]['messages']],
+                                 ['Question'] if enabled else ['Question', ''])
+                self.assertEqual(await Chats.get_chat_title_by_id(self.chat), 'Answer' if enabled else 'Prompt')
+
+    async def test_manual_rename_between_commit_and_event(self):
+        await self.start()
+        await asyncio.wait_for(self.initial_done.wait(), 3)
+        self.emit.reset_mock()
+        update = Chats.update_chat_title_by_id
+
+        async def rename_after_commit(*args, **kwargs):
+            updated = await update(*args, **kwargs)
+            await Chats.update_chat_by_id(self.chat, {'title': 'Mine'})
+            return updated
+
+        with patch.object(Chats, 'update_chat_title_by_id', rename_after_commit):
+            await self.finish()
+        self.assertEqual(await Chats.get_chat_title_by_id(self.chat), 'Mine')
+        self.emit.assert_not_awaited()
 
     async def test_existing_branch_without_marker_keeps_upstream_title_request(self):
         await self.start(auto=False)

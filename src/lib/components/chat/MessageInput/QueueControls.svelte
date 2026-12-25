@@ -10,30 +10,37 @@
 	export let queue: ServerQueue;
 	export let items: { id: string; prompt: string; files: any[] }[];
 	export let onUpdate: QueueUpdate;
-	export let onDelete: (id: string) => void;
 
-	let busy = false;
+	let updating = false;
+	$: busy = updating || !queue.confirmed;
 	let drag: { id: string; snapshot: ServerQueue } | null = null;
 	let target = '';
 	let edit: { id: string; snapshot: ServerQueue; original: string; content: string } | null = null;
 	$: if (edit && !queue.ids.includes(edit.id)) edit = null;
+	$: if (drag && !queue.confirmed) endDrag();
 
 	async function apply(change: QueueChange, snapshot = queue) {
-		if (busy) return;
-		busy = true;
+		if (updating || !queue.confirmed || !snapshot.confirmed) return;
+		updating = true;
 		try {
 			const saved = await onUpdate(snapshot, change);
 			if (edit && change.action === 'edit') {
-				// Keep the draft after a conflict; an explicit retry uses the refreshed order.
+				// A retry can adopt a new order, never someone else's replacement text.
 				if (saved) edit = null;
-				else {
-					edit.snapshot = queue;
-					edit.original = items.find((item) => item.id === edit?.id)?.prompt ?? edit.original;
-				}
+				else if (queue.confirmed) edit.snapshot = queue;
 			}
+			return saved;
 		} finally {
-			busy = false;
+			updating = false;
 		}
+	}
+
+	async function beginEdit(id: string) {
+		if (busy || edit) return;
+		if (!queue.paused && !(await apply({ action: 'pause' }))) return;
+		const item = items.find((item) => item.id === id);
+		if (!item || !queue.paused || !queue.confirmed) return;
+		edit = { id, snapshot: queue, original: item.prompt, content: item.prompt };
 	}
 
 	function endDrag() {
@@ -113,38 +120,42 @@
 						id={item.id}
 						content={item.prompt}
 						files={item.files}
-						{onDelete}
-						onEdit={() =>
-							(edit = {
-								id: item.id,
-								snapshot: queue,
-								original: item.prompt,
-								content: item.prompt
-							})}
+						onDelete={() => apply({ action: 'remove', message_id: item.id })}
+						onEdit={() => beginEdit(item.id)}
 					/>
 				</div>
 			</div>
 			{#if edit?.id === item.id}
 				<div class="p-1 text-xs text-end">
+					<p role="status" class="text-start mb-1">
+						{item.prompt !== edit.original
+							? $i18n.t('Message changed elsewhere. Copy your edits before reopening it.')
+							: queue.paused
+								? $i18n.t('The queue stays paused until you resume it.')
+								: $i18n.t('Queue resumed elsewhere. Pause it to save your edits.')}
+					</p>
 					<textarea
 						aria-label={$i18n.t('Edit queued message')}
 						class="w-full rounded-lg bg-base-500/10 p-2 text-sm"
 						rows="3"
-						disabled={busy}
+						disabled={updating}
 						bind:value={edit.content}
 						on:keydown={(event) => {
-							if (event.key === 'Escape' && !busy) {
+							if (event.key === 'Escape' && !updating) {
 								event.stopPropagation();
 								edit = null;
 							}
 						}}
 					></textarea>
-					<button type="button" disabled={busy} on:click={() => (edit = null)}
+					<button type="button" disabled={updating} on:click={() => (edit = null)}
 						>{$i18n.t('Cancel')}</button
 					>
 					<button
 						type="button"
-						disabled={busy || (!edit.content.trim() && !item.files.length)}
+						disabled={busy ||
+							!queue.paused ||
+							item.prompt !== edit.original ||
+							(!edit.content.trim() && !item.files.length)}
 						on:click={() =>
 							edit &&
 							apply(

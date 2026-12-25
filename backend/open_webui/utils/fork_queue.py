@@ -4,6 +4,7 @@ import base64
 import time
 from contextlib import asynccontextmanager
 from typing import Literal
+from uuid import uuid4
 
 from cryptography.fernet import Fernet, InvalidToken
 from cryptography.hazmat.primitives import hashes
@@ -21,9 +22,11 @@ from open_webui.utils.session_records import has_pending_tool_approval
 
 
 class QueueChange(BaseModel):
-    action: Literal['pause', 'resume', 'clear', 'reorder', 'edit']
+    action: Literal['pause', 'resume', 'clear', 'remove', 'reorder', 'edit']
     parent_id: str
     ids: list[str]
+    revisions: dict[str, str] | None = None
+    require_paused: bool = False
     order: list[str] | None = None
     message_id: str | None = None
     content: str | None = None
@@ -159,6 +162,10 @@ async def change_queue(request, chat_id, change: QueueChange, user):
         ids = [m['id'] for m in sorted(items, key=position)]
         if reply.get('role') != 'assistant' or chat.current_message_id != parent or ids != change.ids:
             raise HTTPException(409, 'Queue changed. Refresh before retrying.')
+        if action in ('clear', 'remove', 'resume'):
+            revisions = {m['id']: m['meta']['queue_revision'] for m in items if m['meta'].get('queue_revision')}
+            if revisions != (change.revisions or {}):
+                raise HTTPException(409, 'Queue changed. Refresh before retrying.')
 
         meta = dict(reply.get('meta') or {})
         dirty = []
@@ -169,6 +176,8 @@ async def change_queue(request, chat_id, change: QueueChange, user):
                 messages[mid]['meta']['queue_position'] = index
                 dirty.append(mid)
         elif action == 'edit':
+            if change.require_paused and not meta.get('queue_paused'):
+                raise HTTPException(409, 'Queue resumed. Pause before saving edits.')
             if change.message_id not in ids or change.expected_content is None or change.content is None:
                 raise HTTPException(422, 'Expected a pending message, original text and replacement text.')
             item = messages[change.message_id]
@@ -177,14 +186,23 @@ async def change_queue(request, chat_id, change: QueueChange, user):
             if not change.content.strip() and not item.get('files'):
                 raise HTTPException(422, 'Expected text or attachments.')
             item['content'] = change.content
+            item['meta']['queue_revision'] = str(uuid4())
             dirty.append(change.message_id)
-        elif action == 'clear':
-            await resume_settings(db, chat, parent)
-            await ChatMessages.delete_message_ids_by_chat_id(chat_id, set(ids), db=db)
-            reply['childrenIds'] = [mid for mid in reply.get('childrenIds', []) if mid not in ids]
+        elif action in ('clear', 'remove'):
+            removed = set(ids)
+            if action == 'remove':
+                if not change.message_id or change.message_id not in ids:
+                    raise HTTPException(422, 'Expected a pending message.')
+                removed = {change.message_id}
+            if len(removed) == len(ids):
+                await resume_settings(db, chat, parent)
+            await ChatMessages.delete_message_ids_by_chat_id(chat_id, removed, db=db)
+            reply['childrenIds'] = [mid for mid in reply.get('childrenIds', []) if mid not in removed]
             dirty.append(parent)
         else:
             meta['queue_paused'] = action == 'pause' or has_pending_tool_approval(reply.get('output'))
+            if not meta['queue_paused'] and not ids:
+                await resume_settings(db, chat, parent)
             if action == 'resume' and reply.get('error'):
                 meta['queue_error_acknowledged'] = True
             reply['meta'] = meta

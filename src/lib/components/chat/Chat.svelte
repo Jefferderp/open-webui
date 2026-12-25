@@ -1937,6 +1937,8 @@
 	};
 	$: if (!prompt.trim()) emitTyping(false);
 
+	// Track server-loaded pending metadata before merging in local optimistic messages.
+	const savedQueueMeta = new WeakSet<object>();
 	const mergeChatMessages = (
 		incoming: typeof history,
 		baseline: Record<string, any> | null = null
@@ -1968,6 +1970,7 @@
 			) &&
 			Object.keys(next).some((id) => !history.messages[id]);
 		for (const [id, message] of Object.entries(next) as [string, any][]) {
+			if (message.meta?.status === 'pending') savedQueueMeta.add(message.meta);
 			const local = history.messages[id];
 			if (!baseline && !local && message.role === 'assistant' && message.done === false)
 				getMessageStream($chatId, id);
@@ -3916,6 +3919,9 @@
 				chatContent.history ??= convertMessagesToHistory(chatContent.messages);
 				const loadedSequences: Record<string, number> = loadedChat.stream_sequences ?? {};
 				const loadedMessages = { ...chatContent.history.messages };
+				for (const message of Object.values(loadedMessages) as any[]) {
+					if (message?.meta?.status === 'pending') savedQueueMeta.add(message.meta);
+				}
 				// Keep live updates received while the chat was loading.
 				for (const [messageId, message] of Object.entries(history.messages)) {
 					const loadedSequence = loadedSequences[messageId];
@@ -4247,7 +4253,8 @@
 		chat,
 		userId: $user?.id,
 		reply: history.currentId ? history.messages[history.currentId] : undefined,
-		pending: backendQueue
+		pending: backendQueue,
+		saved: savedQueueMeta
 	});
 	const onQueueUpdate: QueueUpdate = (queue, change) =>
 		updateQueue(queue, change, {
@@ -4798,7 +4805,9 @@
 		const queued =
 			!bridgeRequest &&
 			lastMessage?.role === 'assistant' &&
-			(lastMessage.done === false || backendQueue.length > 0) &&
+			(lastMessage.done === false ||
+				backendQueue.length > 0 ||
+				(enhancedQueue && lastMessage.meta?.queue_paused)) &&
 			usesBackendQueue(_files);
 
 		// Create user message
@@ -6514,6 +6523,7 @@
 		stopDraft?.();
 		stopDraft = undefined;
 		if (!key || !owner) return null;
+		const stillEnabled = () => get(user)?.id === owner && get(settings)?.fork?.serverDrafts !== false;
 		const url = `${WEBUI_API_BASE_URL}/chats/drafts/${encodeURIComponent(key)}?user_id=${encodeURIComponent(owner)}`;
 		const sync = draftSync(
 			async (body) => {
@@ -6535,12 +6545,25 @@
 				files = draft.files;
 				messageInput?.setText(prompt);
 			},
-			(error) =>
-				toast.warning(
+			(error, unsavedText) => {
+				const message =
 					error === 409
-						? 'Draft changed elsewhere. Copy your edits and reload before continuing.'
-						: 'Could not sync this draft.'
-				)
+						? 'Draft changed elsewhere. Sync paused. Reload to see the saved version.'
+						: 'Could not sync this draft.';
+				if (!unsavedText) return toast.warning(message);
+				// The old input may already be gone. Offer an explicit copy, never
+				// insert these edits into the destination chat or persist them locally.
+				toast.warning(message, {
+					duration: 30000,
+					action: {
+						label: 'Copy unsaved text',
+						onClick: () => {
+							if (stillEnabled()) void copyToClipboard(unsavedText);
+						}
+					}
+				});
+			},
+			stillEnabled
 		);
 		const connection = $socket;
 		const changed = (event: { key: string; version: number }) => {
@@ -6785,6 +6808,7 @@
 		}}
 		shareEnabled={!!history.currentId}
 		readOnly={isShared}
+		pinOwner={!!$user?.id && chat?.id === $chatId && chat?.user_id === $user.id}
 		temporary={$temporaryChat}
 		scrollToTop={!isNearTop ? scrollToTop : null}
 		shareHandler={() => (showShareModal = true)}

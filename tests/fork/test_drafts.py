@@ -63,6 +63,25 @@ class DraftTest(unittest.IsolatedAsyncioTestCase):
                     self.assertIsNone(await ChatViewStates.get(f'draft:{self.owner}', chat_id, db))
         self.assertNotIn('draft:changed', [call.args[0] for call in emit.await_args_list])
 
+    async def test_disable_while_put_body_is_in_flight(self):
+        # The signed-in user dependency is a snapshot taken before reading the body.
+        self.assertEqual((await self.save(self.chat, 0, 'existing')).status_code, 200)
+        emit = self.enterContext(patch.object(sio, 'emit'))
+        for key, version in [('new', 0), (self.chat, 1)]:
+            await Users.update_user_settings_by_id(self.owner, {'ui': {'fork': {'serverDrafts': True}}})
+
+            async def body():
+                await Users.update_user_settings_by_id(self.owner, {'ui': {'fork': {'serverDrafts': False}}})
+                yield b'{"version":%d,"prompt":"late","files":[]}' % version
+
+            with self.subTest(key=key):
+                response = await self.client.put(self.url(key), content=body())
+                self.assertEqual(response.status_code, 403)
+                async with get_async_db() as db:
+                    state = await ChatViewStates.get(f'draft:{self.owner}', '' if key == 'new' else key, db)
+                    self.assertEqual(state and state['prompt'], 'existing' if version else None)
+        self.assertNotIn('draft:changed', [call.args[0] for call in emit.await_args_list])
+
     async def test_file_only_restore_and_deletion(self):
         fid = str(uuid4())
         async with get_async_db() as db:

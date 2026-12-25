@@ -176,6 +176,120 @@ test('disable cancels debounce and queued work; navigation flushes the old key',
 	assert.equal(writes[0].prompt, 'saved');
 });
 
+test('a rejected older snapshot cannot swallow the send clear or final edit on navigation', async () => {
+	for (const next of ['', 'corrected']) {
+		const { tab, request } = server();
+		await request({ version: 0, prompt: 'saved earlier', files: [] });
+		const gate = Promise.withResolvers();
+		const a = tab((body) => (body?.prompt === 'invalid' ? gate.promise : request(body)));
+		await a.refresh();
+		a.change('invalid', []);
+		const writing = a.flush();
+		if (next) a.change(next, []);
+		else a.clear();
+		a.close(true);
+		gate.reject(422);
+		await writing;
+		assert.equal((await request()).prompt, next);
+	}
+});
+
+test('removing a local upload catches up with a remote clear or delayed restore', async () => {
+	for (const clear of [true, false]) {
+		const { tab, request, writes } = server();
+		await request({ version: 0, prompt: 'draft', files: [] });
+		const a = tab();
+		const reading = a.refresh();
+		if (clear) await reading;
+		const text = clear ? 'draft' : '';
+		a.change(text, [{ status: 'uploading' }]);
+		await reading;
+		if (clear) {
+			await request({ version: 1, prompt: '', files: [] });
+			await a.changed(2);
+		}
+		assert.equal(a.applied.at(-1)?.prompt ?? '', text);
+		await a.change(text, []);
+		assert.equal(a.applied.at(-1)?.prompt, clear ? '' : 'draft');
+		assert.equal(writes.length, clear ? 2 : 1);
+	}
+});
+
+test('a refresh drops deleted uploads even if the stored draft version did not change', async () => {
+	const { tab } = server();
+	let files = [{ id: 'doc', type: 'file', status: 'uploaded', name: 'doc.txt' }];
+	const a = tab(async () => ({ version: 1, prompt: 'keep text', files }));
+	await a.refresh();
+	assert.equal(a.applied[0].files[0].name, 'doc.txt');
+	files = [];
+	await a.refresh();
+	assert.deepEqual(a.applied.at(-1).files, []);
+	assert.equal(a.applied.at(-1).prompt, 'keep text');
+	await a.refresh();
+	assert.equal(a.applied.length, 2);
+});
+
+test('a navigation conflict offers the latest unsaved text without overwriting the winner', async () => {
+	const { request } = server();
+	const gate = Promise.withResolvers();
+	const warnings = [];
+	const a = draftSync(
+		async (body) => {
+			await gate.promise;
+			return request(body);
+		},
+		() => assert.fail('must not update the next editor'),
+		(...args) => warnings.push(args)
+	);
+	a.change('first', []);
+	const writing = a.flush();
+	a.change('last edit', []);
+	a.close(true);
+	await request({ version: 0, prompt: 'winner', files: [] });
+	gate.resolve();
+	await writing;
+	assert.deepEqual(warnings, [[409, 'last edit']]);
+	assert.equal((await request()).prompt, 'winner');
+});
+
+test('leaving a chat then disabling sync cancels writes waiting behind an older request', async () => {
+	const { request, writes } = server();
+	const gate = Promise.withResolvers();
+	let enabled = true;
+	const a = draftSync(
+		async (body) => {
+			const result = await request(body);
+			await gate.promise;
+			return result;
+		},
+		() => assert.fail(),
+		() => assert.fail(),
+		() => enabled
+	);
+	a.change('first', []);
+	const writing = a.flush();
+	a.change('private', []);
+	a.close(true);
+	enabled = false;
+	gate.resolve();
+	await writing;
+	assert.deepEqual(writes.map((write) => write.prompt), ['first']);
+});
+
+test('a forbidden read cancels pending writes, including on navigation', async () => {
+	const { tab, writes, request } = server();
+	const a = tab(async (body) => {
+		if (!body) throw 403;
+		return request(body);
+	});
+	const reading = a.refresh();
+	a.change('never upload', []);
+	a.close(true);
+	await reading;
+	await a.flush();
+	assert.deepEqual(writes, []);
+});
+
 test('a newer event arriving before our save response triggers a new read', async () => {
 	const { tab, request } = server();
 	const gate = Promise.withResolvers();

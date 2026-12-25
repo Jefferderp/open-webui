@@ -21,6 +21,8 @@ export function openFolderChat(
 	appLayout: AppLayoutContext | undefined,
 	event?: MouseEvent
 ) {
+	const classic = get(settings)?.fork?.classicNavigation !== false;
+	if (classic && (event?.defaultPrevented || event?.altKey)) return;
 	markRead(chat);
 	const href = `/c/${chat.id}`;
 	if (wantsBrowserTab(event)) {
@@ -29,7 +31,7 @@ export function openFolderChat(
 		return;
 	}
 	event?.preventDefault();
-	if (get(settings)?.fork?.classicNavigation === false && appLayout?.openPageTab) {
+	if (!classic && appLayout?.openPageTab) {
 		appLayout.openPageTab({ href, label: chat.title });
 	} else {
 		selectedFolder.set(null);

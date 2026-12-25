@@ -337,6 +337,23 @@ async def periodic_malloc_trim(libc: ctypes.CDLL):
         await asyncio.to_thread(libc.malloc_trim, 0)
 
 
+def schedule_initial_title(ctx):
+    # asyncio only keeps weak references. Own the task independently of the reply run.
+    state = ctx['request'].app.state
+    if not hasattr(state, 'initial_title_tasks'):
+        state.initial_title_tasks = set()
+
+    async def generate():
+        try:
+            await background_tasks_handler(ctx)
+        except Exception:
+            log.exception('Error generating initial chat title')
+
+    task = asyncio.create_task(generate())
+    state.initial_title_tasks.add(task)
+    task.add_done_callback(state.initial_title_tasks.discard)
+
+
 async def emit_chat_list_event(metadata: dict, chat_id: str):
     if not is_saved_chat_id(chat_id):
         return
@@ -576,6 +593,11 @@ async def lifespan(app: FastAPI):
     yield
 
     await publish_event(request, EVENTS.SYSTEM_SHUTDOWN_STARTED, source='system')
+    title_tasks = tuple(getattr(app.state, 'initial_title_tasks', ()))
+    for task in title_tasks:
+        task.cancel()
+    if title_tasks:
+        await asyncio.gather(*title_tasks, return_exceptions=True)
     await app_connections.close()
 
     # Shutdown: clean up shared resources
@@ -1564,13 +1586,7 @@ async def chat_completion(
                             'event_emitter': event_emitter,
                         }
 
-                        async def run_initial_title_generation():
-                            try:
-                                await background_tasks_handler(title_ctx)
-                            except Exception:
-                                log.exception('Error generating initial chat title')
-
-                        asyncio.create_task(run_initial_title_generation())
+                        schedule_initial_title(title_ctx)
                         # Restore before fan-out so secondary models still lose chat-level tasks.
                         if two_stage_titles and initial_title_generation:
                             tasks = {**(tasks or {}), TASKS.TITLE_GENERATION: True}
@@ -1609,7 +1625,15 @@ async def chat_completion(
                             raise HTTPException(status_code=400, detail='Invalid response ID.')
                         metadata['user_message_id'] = message.get('parentId')
                     else:
-                        turn = await Chats.insert_chat_turn(chat_id, user, user_message, message_ids)
+                        turn = await Chats.insert_chat_turn(
+                            chat_id, user, user_message, message_ids,
+                            respect_pause=not (metadata['internal'] or metadata.get('automation_id') or metadata.get('regeneration_message_id')),
+                        )
+                        if turn.get('queued'):
+                            from open_webui.utils.subagents import notify_queue_change
+
+                            await notify_queue_change(chat_id, user.id, user_message['id'])
+                            return {'status': True, 'queued': True, 'chat_id': chat_id}
                         event_emitter = await get_event_emitter(
                             {**metadata, 'message_id': turn['currentId']}, update_db=False
                         )
@@ -1781,13 +1805,7 @@ async def chat_completion(
 
                     title_ctx['initial_title'] = True
 
-                    async def run_router_title_generation():
-                        try:
-                            await background_tasks_handler(title_ctx)
-                        except Exception:
-                            log.exception('Error generating router chat title')
-
-                    asyncio.create_task(run_router_title_generation())
+                    schedule_initial_title(title_ctx)
 
                 response = await chat_completion_handler(request, form_data, user)
 

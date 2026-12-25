@@ -32,7 +32,7 @@
 	import type Chat from './Chat.svelte';
 	import type { OpenMachinePath } from './Messages/machinePaths';
 	import { pageTabKey } from './Tabs/tabs';
-	import { navigatePage, panelTabs, startChat, type PageRequest } from './Tabs/navigation';
+	import { classicHistory, navigatePage, panelTabs, startChat, type PageRequest } from './Tabs/navigation';
 	import Page from './Tabs/Page.svelte';
 	let pageViews: Record<string, Page> = {};
 	let pendingPageTab: PageRequest | null = null;
@@ -792,13 +792,25 @@
 		focusMainChat();
 		if (!isLargeScreen) showTabs.set(false);
 	};
-	const onHistoryEntryChange = (entry: string) => {
-		if (entry === historyEntry) return;
+	const followClassicHistory = classicHistory(get(settings)?.fork?.classicNavigation !== false, () => {
+		// A selected workspace tab is not a request to open the tools drawer.
+		showTabs.set(false);
+		pendingPageTab = null;
+		poppedHref = '';
+	});
+	const onHistoryEntryChange = (entry: string, classic: boolean, settingsOpen: boolean) => {
+		const changed = entry !== historyEntry;
 		historyEntry = entry;
-		if (!get(navigating)) showAddressed();
+		if (get(navigating)) return;
+		followClassicHistory(classic, settingsOpen, changed && !!get(page).state.tab, mainChatHref);
+		if (!classic && changed) showAddressed();
 	};
-	// Only $page triggers this, since addHistoryEntry records its entry before $page catches up.
-	$: onHistoryEntryChange(`${$page.state.tab} ${$page.url.pathname}`);
+	// Settings closes via shallow Back, often without changing the tab token.
+	$: onHistoryEntryChange(
+		`${$page.state.tab} ${$page.url.pathname}`,
+		classicNavigation,
+		!!$page.state.settings
+	);
 	const activateFilesOnDrag = (node: HTMLElement, tab: Tab) => {
 		if (tab.kind !== 'files') return;
 		let timer: ReturnType<typeof setTimeout> | undefined;

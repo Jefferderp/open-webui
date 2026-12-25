@@ -5,7 +5,7 @@
 
 **Settings → Fork Settings** (`/settings/fork`) contains the per-account overrides. Each defaults on. Turn any off to use the corresponding upstream behavior. Hard-refresh other open clients after changes.
 
-- Classic navigation, Pin/Unpin from the current chat menu, and Escape protection. The Stop button still works.
+- Classic navigation, Pin/Unpin from the current chat menu, and Escape protection. With Escape protection on, Stop remains available beside Send while you compose a follow-up. Stop does not submit the draft.
 - Titles from the first prompt and again from the completed first turn. The second pass adds a model call when automatic titles are enabled.
 - Sequential queues in saved personal chats: one message per turn, including after the browser closes. Reorder, edit, clear, pause, resume or stop and pause. Leave upstream message queuing enabled. Resolve pending approvals before resuming. Drain or clear paused queues before switching modes: upstream can combine prompts and interrupt a running agent.
 - Server-synced unsent drafts for New Chat and saved personal chats: the server now receives text **before you press Send**. Only completed, account-owned uploads sync; local files, inline images, temporary chats, and embedded composers do not. Disable before typing if you prefer browser-only drafts. Turning sync off does not erase existing saved drafts.

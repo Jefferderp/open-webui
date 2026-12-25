@@ -11,6 +11,17 @@ class ComposerTests(unittest.TestCase):
         for block in (flush, retry):
             self.assertTrue("'rejected'" in block and "'deferred'" in block and 'error: String(error)' in block)
 
+    def test_empty_paused_queue_still_uses_backend_admission(self):
+        source = Path('src/lib/components/chat/Chat.svelte').read_text()
+        admission = source.split('const queued =\n')[1].split(';')[0]
+        self.assertIn('enhancedQueue && lastMessage.meta?.queue_paused', admission)
+
+    def test_managed_edits_require_a_pause_and_never_rebase_over_remote_text(self):
+        source = Path('src/lib/components/chat/MessageInput/QueueControls.svelte').read_text()
+        self.assertIn("await apply({ action: 'pause' }", source)
+        self.assertNotIn('edit.original =', source)
+        self.assertIn("action: 'remove'", source)
+
     def test_no_composer_batching(self):
         source = Path('src/lib/components/chat/Chat.svelte').read_text()
         self.assertIn('if (enhancedQueue || embedded || boundary === 0)', source)

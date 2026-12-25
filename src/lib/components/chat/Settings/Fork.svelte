@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { tick } from 'svelte';
 	import { settings } from '$lib/stores';
 	import Switch from '$lib/components/common/Switch.svelte';
 
@@ -17,22 +18,22 @@
 		[
 			'ignoreEscape',
 			'Ignore Escape while generating',
-			'Use Stop to cancel a reply. Escape still closes dialogs.'
+			'Keep Stop available while typing. Escape still closes dialogs and can clear tool selections.'
 		],
 		[
 			'twoStageTitles',
-			'Update the first title twice',
+			'Two-stage chat titles',
 			'Generate a title from the first prompt, then refine it after the reply. Requires automatic titles and uses an extra model call.'
 		],
 		[
 			'enhancedQueue',
 			'Sequential queue and controls',
-			'Send one message per turn. Reorder, edit, clear or pause saved personal queues. Off restores upstream batching and steering.'
+			'Send one message per turn in saved personal chats. Finish or clear queues before turning this off: Open WebUI may combine messages or interrupt a reply.'
 		],
 		[
 			'serverDrafts',
 			'Sync unsent drafts',
-			'Store unsent text and uploaded attachments on this server across devices. Excludes temporary chats.'
+			'Save text and completed uploads to this server before you send, except in temporary chats. Turning this off does not delete saved drafts.'
 		],
 		[
 			'sidebarActivity',
@@ -42,22 +43,37 @@
 	];
 	let saving = false;
 	let revision = 0;
+	let status = '';
 
 	async function toggle(key: string, value: boolean) {
+		if (saving) return;
+		const id = `fork-${key}-control`;
+		const focused = document.activeElement?.id === id;
 		saving = true;
+		status = 'Saving…';
 		try {
 			await saveSettings({ fork: { [key]: value } });
+			status = 'Saved';
 		} catch {
 			// The modal reports save errors. Reset the switch to the last confirmed value.
+			status = 'Change not saved. Check your connection and try again.';
 			revision++;
 		} finally {
 			saving = false;
+			await tick();
+			// Disabling a focused switch drops keyboard focus in Chromium.
+			if (focused && document.activeElement === document.body) {
+				document.getElementById(id)?.focus({ preventScroll: true });
+			}
 		}
 	}
 </script>
 
 <section id="tab-fork" aria-label="Fork Settings" class="space-y-2 text-sm">
-	<h2 class="font-medium text-lg">Fork Settings</h2>
+	<div class="flex flex-wrap items-center justify-between gap-2">
+		<h2 class="font-medium text-lg">Fork Settings</h2>
+		<span role="status" class="text-xs">{status}</span>
+	</div>
 	<p class="text-base-500">
 		These account settings save automatically. Turn a feature off to use Open WebUI’s original
 		behavior. Reload other windows after changes.
@@ -66,7 +82,9 @@
 		{#each options as [key, label, detail]}
 			<div class="flex items-center justify-between gap-4 py-2">
 				<div>
-					<div class="font-medium" id="fork-{key}">{label}</div>
+					<label class="font-medium cursor-pointer" id="fork-{key}" for="fork-{key}-control">
+						{label}
+					</label>
 					<p class="text-xs text-base-500 mt-1">{detail}</p>
 				</div>
 				<Switch

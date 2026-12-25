@@ -49,6 +49,7 @@
 
 	export let shareEnabled: boolean = false;
 	export let readOnly: boolean = false;
+	export let pinOwner = false;
 
 	export let shareHandler: Function;
 	export let renameHandler: Function;
@@ -71,9 +72,10 @@
 
 	let showFullMessages = false;
 	let show = false;
-	$: pinChatId = chat?.id;
+	$: pinChatId = pinOwner && !chat?.archived && !chat?.meta?.internal ? chat?.id : null;
 	$: pinEnabled = $settings?.fork?.chatPin !== false;
-	$: pin = show ? openChatPin(pinChatId, pinEnabled, readOnly, isTemporary) : null;
+	const isCurrent = (id: string) => pinChatId === id && pinEnabled && !readOnly && !isTemporary;
+	$: pin = show ? openChatPin(pinChatId, pinEnabled, readOnly, isTemporary, isCurrent) : null;
 	let dropdown: Dropdown;
 
 	const getChatAsText = async () => {
@@ -328,8 +330,16 @@
 				<hr class="border-base-50/30 dark:border-base-800/30 mx-1 my-0.5" />
 
 				{#if pin}
-					{#await pin.pinned then pinned}
+					{#await pin.pinned}
+						<button type="button" role="menuitem" disabled aria-busy="true"
+							class="flex h-[1.6875rem] w-full items-center gap-2 px-2 text-[0.8125rem] opacity-60"
+						>
+							<PinIcon className="size-3.5" strokeWidth="1.5" />
+							{$i18n.t('Loading...')}
+						</button>
+					{:then pinned}
 						<button
+							type="button"
 							role="menuitem"
 							draggable="false"
 							class="flex h-[1.6875rem] w-full items-center gap-2 rounded-xl px-2 text-[0.8125rem] cursor-pointer select-none hover:bg-base-50/40 dark:hover:bg-base-800/40"
@@ -344,7 +354,17 @@
 							{/if}
 						</button>
 					{:catch}
-						<!-- Don't offer a toggle when its current state is unknown. -->
+						<button
+							type="button"
+							role="menuitem"
+							class="flex h-[1.6875rem] w-full items-center gap-2 rounded-xl px-2 text-[0.8125rem] cursor-pointer hover:bg-base-50/40 dark:hover:bg-base-800/40"
+							on:click|preventDefault={() => {
+								pin = openChatPin(pinChatId, pinEnabled, readOnly, isTemporary, isCurrent);
+							}}
+						>
+							<PinIcon className="size-3.5" strokeWidth="1.5" />
+							{$i18n.t('Pin')}: {$i18n.t('Retry')}
+						</button>
 					{/await}
 				{/if}
 

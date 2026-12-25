@@ -161,6 +161,34 @@ async def notify_queue_change(chat_id: str, user_id: str, message_id: str, *, ac
         logging.getLogger(__name__).exception('Failed to notify queue change for chat %s', chat_id)
 
 
+async def append_queued_message(session, chat, user, user_message, reply, messages, enhanced):
+    """Append under the caller's chat transaction. Notify only after commit."""
+    chat_id, parent_id = chat.id, reply['id']
+    # Same-second writes and partial saves can reorder childrenIds. Allocate under the DB lock.
+    meta = {'status': 'pending'}
+    if enhanced:
+        meta['queue_position'] = max(map(_queue_position, messages.values()), default=0) + 1
+    message = {
+        'id': user_message['id'],
+        'parentId': parent_id,
+        'childrenIds': [],
+        'role': 'user',
+        'content': user_message.get('content', ''),
+        **({'files': user_message['files']} if user_message.get('files') else {}),
+        'model': reply.get('model'),
+        'user_id': user.id,
+        'user': {'id': user.id, 'name': user.name},
+        'meta': meta,
+        'timestamp': int(time.time()),
+    }
+    reply.setdefault('childrenIds', []).append(message['id'])
+    chat.updated_at = int(time.time())
+    await ChatMessages.upsert_message(message['id'], chat_id, user.id, message, db=session)
+    await ChatMessages.upsert_message(
+        parent_id, chat_id, reply.get('user_id') or chat.user_id, reply, db=session
+    )
+
+
 async def queue_user_message(
     request: Request, chat_id: str, user: UserModel, user_message: dict, parent_id: str
 ) -> bool:
@@ -177,38 +205,17 @@ async def queue_user_message(
             if (messages.get(last_id) or {}).get('role') == 'assistant':
                 parent_id = user_message['parentId'] = last_id
             reply = messages.get(parent_id)
+            enhanced = fork_enabled(user, 'enhancedQueue')
             # Checked under the lock the reply's own cleanup takes, so the message can't be left unanswered.
             if not reply or not (
-                await ChatMessages.has_queued_message(chat_id, parent_id)
+                (enhanced and (reply.get('meta') or {}).get('queue_paused'))
+                or await ChatMessages.has_queued_message(chat_id, parent_id, db=session)
                 or (reply.get('done') is False and await has_active_runs(request.app.state.redis, chat_id))
             ):
                 return False
-            # Same-second writes and partial saves can reorder childrenIds. Allocate under the DB lock.
-            enhanced = fork_enabled(user, 'enhancedQueue')
-            meta = {'status': 'pending'}
-            if enhanced:
-                meta['queue_position'] = max(map(_queue_position, messages.values()), default=0) + 1
-            message = {
-                'id': user_message['id'],
-                'parentId': parent_id,
-                'childrenIds': [],
-                'role': 'user',
-                'content': user_message.get('content', ''),
-                **({'files': user_message['files']} if user_message.get('files') else {}),
-                'model': reply.get('model'),
-                'user_id': user.id,
-                'user': {'id': user.id, 'name': user.name},
-                'meta': meta,
-                'timestamp': int(time.time()),
-            }
-            reply.setdefault('childrenIds', []).append(message['id'])
-            chat.updated_at = int(time.time())
-            await ChatMessages.upsert_message(message['id'], chat_id, user.id, message, db=session)
-            await ChatMessages.upsert_message(
-                parent_id, chat_id, reply.get('user_id') or chat.user_id, reply, db=session
-            )
+            await append_queued_message(session, chat, user, user_message, reply, messages, enhanced)
     if enhanced or fork_enabled(user, 'sidebarActivity'):
-        await notify_queue_change(chat_id, user.id, message['id'], activity_only=not enhanced)
+        await notify_queue_change(chat_id, user.id, user_message['id'], activity_only=not enhanced)
     return True
 
 
@@ -389,7 +396,11 @@ async def process_pending_internal_messages(
                 ]
             if enhanced:
                 # Filter before picking a batch, including the idle-run fallback.
-                for mid in {m.get('parentId') for m in pending if pending_user_turn(m)}:
+                parents = {m.get('parentId') for m in pending if pending_user_turn(m)}
+                # Pause can precede the first enqueue. Retain the same resume context in that case.
+                if (current.get('meta') or {}).get('queue_paused') and reply_id in (None, chat.current_message_id):
+                    parents.add(chat.current_message_id)
+                for mid in parents:
                     parent = messages.get(mid) or {}
                     if not held(parent):
                         continue
@@ -399,8 +410,14 @@ async def process_pending_internal_messages(
                         parent['meta'] = {**(parent.get('meta') or {}), 'queue_paused': True}
                         await ChatMessages.upsert_message(mid, parent_chat_id, user_id, parent, db=session)
                         paused.append(mid)
+                # A claimed reply is durable before its run is registered. Another worker
+                # can see an idle chat in that gap; it must not take the next user turn.
                 pending = [
-                    m for m in pending if not pending_user_turn(m) or not held(messages.get(m.get('parentId')) or {})
+                    m for m in pending
+                    if not pending_user_turn(m) or (
+                        (parent := messages.get(m.get('parentId')) or {}).get('done') is True
+                        and not held(parent)
+                    )
                 ]
             if not pending or (current.get('done') is not True and has_pending_tool_approval(current.get('output'))):
                 return

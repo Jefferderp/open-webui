@@ -51,9 +51,65 @@ describe('queue actions', () => {
 			{ action: 'resume' }
 		] as const) {
 			await updateQueue(queue, change, api);
-			expect(body()).toEqual({ parent_id: 'reply', ids: ['b', 'a', 'c'], ...change });
+			expect(body()).toEqual({
+				parent_id: 'reply',
+				ids: ['b', 'a', 'c'],
+				...change,
+				...(['clear', 'resume'].includes(change.action) ? { revisions: {} } : {})
+			});
 		}
 		expect(api.stop).not.toHaveBeenCalled();
+	});
+
+	it('binds clear and resume to the reviewed versions even before the first edit', async () => {
+		const { queue, api, body, post } = setup();
+		const updated = serverQueue({
+			...context,
+			pending: context.pending.map((m) =>
+				m.id === 'b' ? { ...m, meta: { ...m.meta, queue_revision: 'new' } } : m
+			)
+		})!;
+		await updateQueue(queue, { action: 'clear' }, api);
+		expect(body().revisions).toEqual({});
+		api.current = () => updated;
+		expect(await updateQueue(queue, { action: 'resume' }, api)).toBe(false);
+		expect(post).toHaveBeenCalledTimes(1);
+		await updateQueue(updated, { action: 'resume' }, api);
+		expect(body().revisions).toEqual({ b: 'new' });
+	});
+
+	it('explains why a blocked resume did not start a turn', async () => {
+		const { queue, api } = setup(200, true);
+		expect(await updateQueue(queue, { action: 'resume' }, api)).toBe(false);
+		expect(api.error).toHaveBeenCalledWith(expect.stringMatching(/approval/i));
+		expect(api.reload).toHaveBeenCalledOnce();
+	});
+
+	it('guards editor saves against another device resuming first', async () => {
+		const { queue, api, body } = setup();
+		await updateQueue(
+			{ ...queue, paused: true },
+			{
+				action: 'edit',
+				message_id: 'a',
+				expected_content: 'old',
+				content: 'draft'
+			},
+			api
+		);
+		expect(body().require_paused).toBe(true);
+	});
+
+	it('requires pause confirmation before allowing inline editing', async () => {
+		const { queue, api } = setup(200, false);
+		expect(await updateQueue(queue, { action: 'pause' }, api)).toBe(false);
+		expect(api.error).toHaveBeenCalled();
+	});
+
+	it('checks revisions for individual removals', async () => {
+		const { queue, api, body } = setup();
+		await updateQueue(queue, { action: 'remove', message_id: 'c' }, api);
+		expect(body().revisions).toEqual({});
 	});
 
 	it('only stops the original reply after confirmed pause', async () => {
@@ -117,6 +173,8 @@ describe('server queue controls', () => {
 			chatId: 'chat',
 			parentId: 'reply',
 			ids: ['b', 'a', 'c'],
+			revisions: {},
+			confirmed: true,
 			running: true,
 			paused: false
 		});
@@ -129,7 +187,43 @@ describe('server queue controls', () => {
 		).toBe(true);
 	});
 
-	it('excludes disabled, unsaved, shared, local and unconfirmed queues', () => {
+	it('keeps the same reply and edited row mounted through optimistic enqueue', async () => {
+		const { queue, api, post } = setup(200, true);
+		const staged = { ...context.pending[0], id: 'new', meta: {} };
+		const pending = [staged, ...context.pending];
+		const optimistic = serverQueue({ ...context, pending })!;
+		expect(optimistic).toMatchObject({
+			chatId: queue.chatId,
+			parentId: queue.parentId,
+			ids: ['new', ...queue.ids],
+			confirmed: false
+		});
+		expect(serverQueue({ ...context, pending: [staged] })?.confirmed).toBe(false);
+		expect(serverQueue({ ...context, pending, enabled: false })).toBeNull();
+
+		const confirmed = { ...queue, ids: optimistic.ids };
+		api.current = () => optimistic;
+		expect(await updateQueue(confirmed, { action: 'remove', message_id: 'new' }, api)).toBe(false);
+		api.current = () => confirmed;
+		expect(await updateQueue(optimistic, { action: 'clear' }, api)).toBe(false);
+		expect(post).not.toHaveBeenCalled();
+
+		const pause = updateQueue(confirmed, { action: 'stop-pause' }, api);
+		api.current = () => optimistic;
+		expect(await pause).toBe(false);
+		expect(api.stop).not.toHaveBeenCalled();
+		expect(api.reload).not.toHaveBeenCalled();
+	});
+
+	it('accepts legacy rows without positions only when loaded from the server', () => {
+		const legacy = { ...context.pending[0], meta: {} };
+		const pending = [legacy, ...context.pending.slice(1)];
+		const saved = new WeakSet([legacy.meta]);
+		expect(serverQueue({ ...context, pending, saved })?.confirmed).toBe(true);
+		expect(serverQueue({ ...context, pending })?.confirmed).toBe(false);
+	});
+
+	it('excludes disabled, unsaved, shared and local queues', () => {
 		for (const chatId of ['', 'local:x', 'temporary:x', 'channel:x', 'folder:x']) {
 			expect(serverQueue({ ...context, chatId, chat: { ...context.chat, id: chatId } })).toBeNull();
 		}
@@ -140,7 +234,7 @@ describe('server queue controls', () => {
 			{ userId: 'other' },
 			{ reply: { ...context.reply, role: 'user' } },
 			{ reply: { ...context.reply, user_id: 'other' } },
-			{ pending: [{ ...context.pending[0], meta: {} }] },
+			{ pending: [{ ...context.pending[0], user_id: 'other' }] },
 			{ pending: [{ ...context.pending[0], parentId: 'other' }] }
 		])
 			expect(serverQueue({ ...context, ...change })).toBeNull();

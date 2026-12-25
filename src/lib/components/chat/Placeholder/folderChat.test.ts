@@ -33,6 +33,31 @@ it('retains upstream folder tabs when disabled', () => {
 	expect(goto).not.toHaveBeenCalled();
 });
 
+it.each([true, false])('respects browser gestures and cancellation (classic=%s)', (classicNavigation) => {
+	settings.set({ fork: { classicNavigation } });
+	const preventDefault = vi.fn();
+	for (const modifier of [
+		{ ctrlKey: true }, { metaKey: true }, { shiftKey: true }, { button: 1 },
+		...(classicNavigation ? [{ altKey: true }, { defaultPrevented: true }] : [])
+	]) {
+		openFolderChat(chat, layout, {
+			button: 0, ...modifier, target: { closest: () => true }, preventDefault
+		} as unknown as MouseEvent);
+	}
+	expect(preventDefault).not.toHaveBeenCalled();
+	expect(layout.openPageTab).not.toHaveBeenCalled();
+	expect(selectedFolder.set).not.toHaveBeenCalled();
+	expect(goto).not.toHaveBeenCalled();
+});
+
+it('preserves upstream Alt-click handling with classic navigation disabled', () => {
+	settings.set({ fork: { classicNavigation: false } });
+	openFolderChat(chat, layout, {
+		button: 0, altKey: true, preventDefault: vi.fn()
+	} as unknown as MouseEvent);
+	expect(layout.openPageTab).toHaveBeenCalledWith({ href: '/c/123', label: 'Example' });
+});
+
 it('leaves modified links to the browser', () => {
 	const preventDefault = vi.fn();
 	openFolderChat(chat, layout, {

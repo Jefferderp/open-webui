@@ -4079,6 +4079,15 @@ def update_assistant_message_from_stream(assistant_message, raw) -> bool:
     return done
 
 
+def _clean_background_text(content: str) -> str:
+    return re.sub(
+        r'<details\b[^<>]*>(?:(?!<details\b).)*?<\/details>|!\[[^\[\]]*\]\([^()]*\)',
+        '',
+        content,
+        flags=re.S | re.I,
+    ).strip()
+
+
 async def _two_stage_title(ctx, messages, model_id, enabled, user):
     if len(messages) != 2:
         return
@@ -4090,8 +4099,17 @@ async def _two_stage_title(ctx, messages, model_id, enabled, user):
     text = replace_skill_mentions_with_labels(prompt.get('content') or '').strip()
     inputs = [{'role': 'user', 'content': text}]
     if not initial:
-        answer = reply.get('content') or get_output_text(reply.get('output'))
-        if reply.get('done') is not True or reply.get('error') or not answer.strip():
+        # The request opted into two stages, but the account may have opted out
+        # since. Don't fall through to upstream and generate a second title.
+        if not fork_enabled(user, 'twoStageTitles'):
+            return
+        finish_reason = (ctx.get('assistant_message') or {}).get('finish_reason')
+        if reply.get('done') is not True or reply.get('error') or finish_reason in {
+            'length', 'content_filter', 'incomplete', 'failed', 'error', 'tool_calls',
+        }:
+            return
+        answer = reply.get('content') or _clean_background_text(get_output_text(reply.get('output')))
+        if not answer:
             return
         inputs.append({'role': 'assistant', 'content': answer})
 
@@ -4130,7 +4148,8 @@ async def _two_stage_title(ctx, messages, model_id, enabled, user):
             title = text[:50]
     if title:
         updated = await Chats.update_chat_title_by_id(chat_id, title.strip(), auto_stage=stage)
-        if updated and ctx['event_emitter']:
+        # A rename or a faster refinement may have superseded the committed write.
+        if updated and ctx['event_emitter'] and await Chats.get_chat_title_by_id(chat_id) == updated.title:
             await ctx['event_emitter']({'type': 'chat:title', 'data': updated.title})
 
 
@@ -4147,8 +4166,10 @@ async def background_tasks_handler(ctx):
         return
 
     # Messages the user sent while this reply ran are answered now; follow-ups for it would go unused.
-    if is_saved_chat_id(metadata.get('chat_id')) and await ChatMessages.has_queued_message(
-        metadata['chat_id'], metadata['message_id']
+    if (
+        not ctx.get('initial_title')
+        and is_saved_chat_id(metadata.get('chat_id'))
+        and await ChatMessages.has_queued_message(metadata['chat_id'], metadata['message_id'])
     ):
         from open_webui.utils.subagents import get_pending_run, process_pending_internal_messages
 
@@ -4187,12 +4208,7 @@ async def background_tasks_handler(ctx):
                 )
 
             if isinstance(content, str):
-                content = re.sub(
-                    r'<details\b[^<>]*>(?:(?!<details\b).)*?<\/details>|!\[[^\[\]]*\]\([^()]*\)',
-                    '',
-                    content,
-                    flags=re.S | re.I,
-                ).strip()
+                content = _clean_background_text(content)
 
             messages.append(
                 {

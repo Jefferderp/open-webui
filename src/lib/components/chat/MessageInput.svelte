@@ -137,6 +137,7 @@
 	import Expand from '../icons/Expand.svelte';
 	import type { ServerQueue, QueueUpdate } from './queueControls';
 	import QueueControls from './MessageInput/QueueControls.svelte';
+	import { generationControls } from './MessageInput/generationControls';
 	import QueuedMessageItem from './MessageInput/QueuedMessageItem.svelte';
 	import TodoList from './Messages/ResponseMessage/TodoList.svelte';
 	import StatusDetails from './StatusDetails.svelte';
@@ -263,6 +264,11 @@
 
 	export let prompt = '';
 	export let files: any[] = [];
+	$: controls = generationControls(
+		!!isActive && (history.messages[history.currentId]?.user_id ?? $_user?.id) === $_user?.id,
+		prompt !== '' || files.length > 0,
+		$settings?.fork?.ignoreEscape
+	);
 
 	export let selectedToolIds: string[] = [];
 	export let selectedSkillIds: string[] = [];
@@ -2255,7 +2261,6 @@
 											queue={managedQueue}
 											items={messageQueue.slice(0, managedQueue.ids.length)}
 											onUpdate={onQueueUpdate}
-											onDelete={onQueueDelete}
 										/>
 									{/key}
 								{/if}
@@ -3112,10 +3117,11 @@
 										{onParamChange}
 									/>
 
-									{#if isActive && (history.messages[history.currentId]?.user_id ?? $_user?.id) === $_user?.id && prompt === '' && files.length === 0}
+									{#if controls.stop}
 										<div class=" flex items-center">
 											<Tooltip content={$i18n.t('Stop')}>
 												<button
+													type="button"
 													aria-label={$i18n.t('Stop')}
 													class="bg-base-0 hover:bg-base-100 text-base-800 dark:bg-base-700 dark:text-base-0 dark:hover:bg-base-800 transition rounded-full p-[0.3125rem]"
 													on:click={(e) => {
@@ -3138,7 +3144,8 @@
 												</button>
 											</Tooltip>
 										</div>
-									{:else}
+									{/if}
+									{#if controls.send}
 										{#if !history?.currentId || history.messages[history.currentId]?.done == true}
 											{#if $_user?.role === 'admin' || ($_user?.permissions?.chat?.stt ?? true)}
 												<!-- {$i18n.t('Record voice')} -->

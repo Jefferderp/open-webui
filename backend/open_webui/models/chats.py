@@ -1369,7 +1369,7 @@ class ChatTable:
         if metadata_row is not None:
             return metadata_row[0]
 
-    async def insert_chat_turn(self, chat_id, user, user_message, message_ids):
+    async def insert_chat_turn(self, chat_id, user, user_message, message_ids, *, respect_pause=True):
         from fastapi import HTTPException
 
         if not await self.has_chat_access(chat_id, user, permission='write'):
@@ -1407,6 +1407,20 @@ class ChatTable:
                     messages.update(await ChatMessages.get_messages_map_by_message_ids(chat_id, [parent_id], db=db))
                 if parent_id is not None and parent_id not in messages:
                     raise HTTPException(409, 'Parent message no longer exists.')
+                # Check under the same lock as insertion: a stale browser may not
+                # know about a pause that committed while the request was in flight.
+                parent = messages.get(parent_id) or {}
+                if (respect_pause and not existing and chat.user_id == user.id
+                        and parent.get('role') == 'assistant' and (parent.get('meta') or {}).get('queue_paused')):
+                    from open_webui.utils.fork_settings import fork_enabled
+
+                    ui = getattr(getattr(user, 'settings', None), 'ui', None) or {}
+                    if fork_enabled(user, 'enhancedQueue') and ui.get('enableMessageQueue') is not False:
+                        from open_webui.utils.subagents import append_queued_message
+
+                        rows = await ChatMessages.get_messages_map_by_chat_id(chat_id, db=db) or {}
+                        await append_queued_message(db, chat, user, user_message, parent, rows, True)
+                        return {'queued': True}
                 message = existing or (
                     dict(user_message)
                     if chat.user_id == user.id

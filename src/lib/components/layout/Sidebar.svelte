@@ -1346,6 +1346,7 @@
 
 	const newChatHandler = async (event?: MouseEvent) => {
 		if (event && (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey)) return;
+		if ($settings?.fork?.classicNavigation !== false && event && (event.defaultPrevented || event.button !== 0)) return;
 		event?.preventDefault();
 		selectedChatId = null;
 		selectedFolder.set(null);
@@ -1630,11 +1631,11 @@
 										class=" cursor-pointer flex h-7.5 w-8 items-center justify-center transition group"
 										href="/"
 										draggable="false"
-										on:click={async (e) => {
-											e.stopImmediatePropagation();
-											e.preventDefault();
-
-											newChatHandler();
+										on:click={(event) => {
+											if ($settings?.fork?.classicNavigation !== false) return newChatHandler(event);
+											event.stopImmediatePropagation();
+											event.preventDefault();
+											return newChatHandler();
 										}}
 										aria-label={$i18n.t('New Chat')}
 									>

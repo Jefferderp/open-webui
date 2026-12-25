@@ -5,6 +5,8 @@ export type ServerQueue = {
 	chatId: string;
 	parentId: string;
 	ids: string[];
+	revisions: Record<string, string>;
+	confirmed: boolean;
 	running: boolean;
 	paused: boolean;
 };
@@ -17,12 +19,14 @@ export function serverQueue({
 	chat,
 	userId,
 	reply,
-	pending
+	pending,
+	saved
 }: {
 	enabled: boolean;
 	chatId: string;
 	chat: { id: string; user_id: string } | null;
 	userId?: string;
+	saved?: WeakSet<object>;
 	reply?: {
 		id: string;
 		user_id?: string;
@@ -30,7 +34,12 @@ export function serverQueue({
 		done?: boolean;
 		meta?: { queue_paused?: boolean };
 	};
-	pending: { id: string; user_id?: string; parentId: string; meta: { queue_position?: number } }[];
+	pending: {
+		id: string;
+		user_id?: string;
+		parentId: string;
+		meta: { queue_position?: number; queue_revision?: string };
+	}[];
 }): ServerQueue | null {
 	if (
 		!enabled ||
@@ -41,24 +50,30 @@ export function serverQueue({
 		!reply?.id ||
 		reply.role !== 'assistant' ||
 		(reply.user_id ?? userId) !== userId ||
-		pending.some(
-			(m) =>
-				m.parentId !== reply.id ||
-				(m.user_id ?? userId) !== userId ||
-				!Number.isInteger(m.meta.queue_position)
-		)
+		pending.some((m) => m.parentId !== reply.id || (m.user_id ?? userId) !== userId)
 	)
 		return null;
 
 	const paused = reply.meta?.queue_paused === true;
 	const running = reply.done === false;
 	if (!running && !paused && !pending.length) return null;
-	return { chatId, parentId: reply.id, ids: pending.map((m) => m.id), running, paused };
+	const revisions = Object.fromEntries(
+		pending.flatMap((m) => (m.meta.queue_revision ? [[m.id, m.meta.queue_revision]] : []))
+	);
+	// Keep every row in the keyed editor, but only trust a missing position for
+	// legacy rows loaded from the server.
+	const confirmed = pending.every(
+		({ meta }) =>
+			Number.isInteger(meta.queue_position) || (meta.queue_position == null && saved?.has(meta))
+	);
+	const ids = pending.map((m) => m.id);
+	return { chatId, parentId: reply.id, ids, revisions, confirmed, running, paused };
 }
 
 export type QueueChange =
 	| { action: 'pause' | 'resume' | 'clear' | 'stop-pause' }
 	| { action: 'move'; id: string; to: number }
+	| { action: 'remove'; message_id: string }
 	| { action: 'edit'; message_id: string; expected_content: string; content: string };
 
 export type QueueUpdate = (queue: ServerQueue, change: QueueChange) => Promise<boolean>;
@@ -77,12 +92,21 @@ export async function updateQueue(
 	const { chatId, parentId, ids } = queue;
 	const sameReply = () => {
 		const current = api.current();
-		return current?.chatId === chatId && current.parentId === parentId ? current : null;
+		return current?.confirmed && current.chatId === chatId && current.parentId === parentId
+			? current
+			: null;
 	};
 	const current = sameReply();
-	if (!current) return false;
+	if (!queue.confirmed || !current) return false;
 	const stale = 'The queue changed. Review the latest messages and try again.';
-	if (ids.length !== current.ids.length || ids.some((id, i) => id !== current.ids[i])) {
+	const checkText = ['clear', 'resume', 'remove'].includes(change.action);
+	if (
+		ids.length !== current.ids.length ||
+		ids.some(
+			(id, i) =>
+				id !== current.ids[i] || (checkText && queue.revisions[id] !== current.revisions[id])
+		)
+	) {
 		api.error(stale);
 		return false;
 	}
@@ -105,7 +129,13 @@ export async function updateQueue(
 			{
 				method: 'POST',
 				headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${api.token}` },
-				body: JSON.stringify({ parent_id: parentId, ids, ...operation })
+				body: JSON.stringify({
+					parent_id: parentId,
+					ids,
+					revisions: checkText ? queue.revisions : undefined,
+					require_paused: change.action === 'edit' && queue.paused ? true : undefined,
+					...operation
+				})
 			}
 		);
 		const result = await response.json().catch(() => null);
@@ -121,10 +151,15 @@ export async function updateQueue(
 				);
 			return false;
 		}
-		// Never cancel first: completion could otherwise start the next turn.
-		if (change.action === 'stop-pause' && latest.running) {
+		if (change.action === 'resume' && result?.paused === true) {
+			api.error('Resolve the pending approval before resuming the queue.');
+			await api.reload();
+			return false;
+		}
+		// Never cancel or open an editor before the pause is durable.
+		if (change.action === 'pause' || change.action === 'stop-pause') {
 			if (result?.paused !== true) throw new Error('Queue pause was not confirmed.');
-			await api.stop(false, parentId);
+			if (change.action === 'stop-pause' && latest.running) await api.stop(false, parentId);
 		}
 		if (sameReply()) await api.reload();
 		return true;
