@@ -5,6 +5,7 @@
 
 **Settings → Fork Settings** (`/settings/fork`) contains the per-account overrides. Each defaults on. Turn any off to use the corresponding upstream behavior. Hard-refresh other open clients after changes.
 
+- **Chat controls in the right sidebar.** Use the sliders at the top right of a chat. The panel stays open alongside wide chats and remembers its width. Narrow panes use a drawer. Click **Default** beside Temperature or another parameter to override it; remove an override with ×. Merely opening the panel changes nothing. The separate Tabs button and any model-specific shortcuts remain available. Embedded composers without a chat header keep the pop-up.
 - Classic navigation, Pin/Unpin from the current chat menu, and Escape protection. With Escape protection on, Stop remains available beside Send while you compose a follow-up. Stop does not submit the draft.
 - Titles from the first prompt and again from the completed first turn. The second pass adds a model call when automatic titles are enabled.
 - Sequential queues in saved personal chats: one message per turn, including after the browser closes. Reorder, edit, clear, pause, resume or stop and pause. Leave upstream message queuing enabled. Resolve pending approvals before resuming. Drain or clear paused queues before switching modes: upstream can combine prompts and interrupt a running agent.

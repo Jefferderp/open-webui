@@ -49,6 +49,7 @@
 	export let tabbed = false;
 	export let tabTitleEditor: Snippet | undefined = undefined;
 	export let tabActions: Snippet | undefined = undefined;
+	export let controlsButton: Snippet | undefined = undefined;
 	export let tabBarActions: Snippet | undefined = undefined;
 	/** The chat menu, owned by Chat so main and side chats share it. */
 	export let chatMenu: Snippet | undefined = undefined;
@@ -100,6 +101,7 @@
 	{/if}
 	{@render chatStatus?.()}
 	{@render saveChat?.()}
+	{@render controlsButton?.()}
 {/snippet}
 
 {#snippet renderChatActions()}
@@ -240,6 +242,7 @@
 							</button>
 						</Tooltip>
 					{/if}
+					{#if !tabbed}{@render controlsButton?.()}{/if}
 				</div>
 			</div>
 		</div>

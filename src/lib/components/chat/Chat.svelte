@@ -179,6 +179,9 @@
 	import MessageInput from '$lib/components/chat/MessageInput.svelte';
 	import Messages from '$lib/components/chat/Messages.svelte';
 	import Navbar from '$lib/components/chat/Navbar.svelte';
+	import Knobs from '../icons/Knobs.svelte';
+	import ControlsSidebar from './Controls/Sidebar.svelte';
+	import { controlsLocation, dockControls } from './Controls/sidebar';
 	import ChatStatus from './ChatStatus.svelte';
 	import { createChatThreads } from './threads';
 	import Sparkles from '$lib/components/layout/Sidebar/icons/Sparkles.svelte';
@@ -5028,6 +5031,22 @@
 	let tabs: Tabs;
 	let fullWidthTabs = false;
 	let mainChatActive = false;
+	let controlsOpen = false;
+	let chatPaneWidth = 0;
+	$: sidebarControls = controlsLocation(
+		$settings?.fork?.sidebarControls,
+		$user?.role === 'admin' || ($user?.permissions?.chat?.controls ?? true),
+		embedded,
+		tabbed
+	) === 'sidebar' && !mainTeamId && (!isShared || !!chat?.write_access);
+	$: if (!sidebarControls || loading || (fullWidthTabs && !mainChatActive) || (tabbed && !tabActive)) {
+		controlsOpen = false;
+	}
+	$: docked = controlsOpen && dockControls(chatPaneWidth, $mobile);
+	const closeControls = () => {
+		controlsOpen = false;
+		document.getElementById(`controls-button-${instanceId}`)?.focus({ preventScroll: true });
+	};
 	let mainChatStyle = '';
 	let mainChatGroupId = '';
 	export let tabTitleEditor: import('svelte').Snippet | undefined = undefined;
@@ -5076,7 +5095,9 @@
 			: true)
 			? renderSaveChat
 			: undefined;
-	$: if (embedded && tabbed) tabBarActions = chatStatus ?? saveChat;
+	$: if (embedded && tabbed) {
+		tabBarActions = sidebarControls && !loading ? sideChatActions : chatStatus ?? saveChat;
+	}
 
 	export const getOverview = () => ({ history, chatUser: chatOwner, showMessage });
 
@@ -6790,6 +6811,28 @@
 	};
 </script>
 
+{#snippet renderControlsButton()}
+	<Tooltip content={$i18n.t('Chat controls')} placement="bottom">
+		<button
+			type="button"
+			id="controls-button-{instanceId}"
+			aria-label={$i18n.t('Chat controls')}
+			aria-expanded={controlsOpen}
+			aria-controls={controlsOpen ? `chat-controls-${instanceId}` : undefined}
+			class="focus-ring flex size-7 shrink-0 items-center justify-center rounded-lg text-base-500 hover:bg-base-100 aria-expanded:bg-base-100 dark:text-base-400 dark:hover:bg-base-800 dark:aria-expanded:bg-base-800"
+			on:click={() => (controlsOpen = !controlsOpen)}
+		>
+			<Knobs className="size-4.5" />
+		</button>
+	</Tooltip>
+{/snippet}
+
+{#snippet sideChatActions()}
+	{@render chatStatus?.()}
+	{@render saveChat?.()}
+	{@render renderControlsButton()}
+{/snippet}
+
 {#snippet renderChatMenu()}
 	<ChatMenu
 		chat={{
@@ -7091,7 +7134,9 @@
 
 		<div class="relative w-full h-full min-h-0 flex">
 			<div
-				class="h-full flex relative max-w-full min-w-0 min-h-0 flex-1 flex-col col-start-1 row-start-2"
+				class="h-full flex relative max-w-full min-w-0 min-h-0 flex-1 col-start-1 row-start-2"
+				class:flex-col={!docked}
+				bind:clientWidth={chatPaneWidth}
 				class:hidden={fullWidthTabs && !mainChatActive}
 				style={fullWidthTabs ? mainChatStyle : undefined}
 				data-main-chat-pane
@@ -7103,6 +7148,7 @@
 				role={fullWidthTabs ? 'tabpanel' : undefined}
 				aria-labelledby={fullWidthTabs ? 'chat-panel-main-chat' : undefined}
 			>
+				<div class={docked ? 'relative flex min-w-0 flex-1 flex-col' : 'contents'}>
 				<!-- An empty new chat keeps its input on screen while it sets itself up. -->
 				{#if mainTeamId}
 					<Team id={mainTeamId} tabbed={fullWidthTabs} />
@@ -7155,6 +7201,7 @@
 						</div>
 					{:else if !embedded}
 						<Navbar
+							controlsButton={sidebarControls && !loading ? renderControlsButton : undefined}
 							tabbed={fullWidthTabs}
 							{tabTitleEditor}
 							chatMenu={classicNavigation && !$chatId && $selectedFolder ? folderTabActions : chatMenu}
@@ -7300,6 +7347,7 @@
 										onModelSelect={saveControls}
 										bind:chatFiles
 										bind:params
+										{sidebarControls}
 										onParamChange={saveParam}
 										bind:files
 										bind:prompt
@@ -7435,6 +7483,7 @@
 										onModelSelect={saveControls}
 										bind:chatFiles
 										bind:params
+										{sidebarControls}
 										onParamChange={saveParam}
 										bind:files
 										bind:prompt
@@ -7529,6 +7578,7 @@
 									onModelSelect={saveControls}
 									bind:chatFiles
 									bind:params
+									{sidebarControls}
 									onParamChange={saveParam}
 									bind:messageInput
 									bind:files
@@ -7582,6 +7632,17 @@
 							</div>
 						{/if}
 					</div>
+				{/if}
+				</div>
+				{#if sidebarControls && controlsOpen}
+					<ControlsSidebar
+						id="chat-controls-{instanceId}"
+						{docked}
+						bind:params
+						bind:chatFiles
+						onParamChange={saveParam}
+						onClose={closeControls}
+					/>
 				{/if}
 			</div>
 

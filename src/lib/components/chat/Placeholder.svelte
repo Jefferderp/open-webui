@@ -51,6 +51,7 @@
 	export let onModelSelect: (models: string[]) => void = () => {};
 	export let chatFiles: any[] = [];
 	export let params: Record<string, any> = {};
+	export let sidebarControls = false;
 	export let onParamChange: (key: string, value: unknown) => void = () => {};
 
 	export let history;
@@ -192,6 +193,7 @@
 		{onModelSelect}
 		bind:chatFiles
 		bind:params
+		{sidebarControls}
 		{onParamChange}
 		bind:files
 		bind:prompt

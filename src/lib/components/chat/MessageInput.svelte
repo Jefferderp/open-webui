@@ -201,6 +201,7 @@
 	export let onModelSelect: (models: string[]) => void = () => {};
 	export let chatFiles: any[] = [];
 	export let params: Record<string, any> = {};
+	export let sidebarControls = false;
 	export let onParamChange: (key: string, value: unknown) => void = () => {};
 
 	let selectedModelIds = [];
@@ -3114,6 +3115,7 @@
 										selectedModels={selectedModelIds}
 										bind:chatFiles
 										bind:params
+										{sidebarControls}
 										{onParamChange}
 									/>
 

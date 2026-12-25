@@ -27,8 +27,8 @@
 
 	let showFiles = getOpen('files');
 	let showValves = getOpen('valves', false);
-	let showSystemPrompt = getOpen('systemPrompt');
-	let showAdvancedParams = false;
+	let showSystemPrompt = getOpen(embed ? 'systemPrompt' : 'sidebar.systemPrompt');
+	let showAdvancedParams = !embed && getOpen('sidebar.advanced');
 
 	const compactSectionButtonClass =
 		'w-full py-1 text-xs font-normal text-base-500 hover:text-base-900 dark:text-base-400 dark:hover:text-base-100 transition cursor-pointer select-none';
@@ -40,10 +40,11 @@
 
 <div class=" dark:text-base-0">
 	{#if !embed}
-		<div class=" flex items-center justify-between dark:text-base-100 mb-2">
+		<div class="sticky top-0 z-10 flex items-center justify-between bg-base-0 py-2 dark:bg-base-900 dark:text-base-100 mb-2">
 			<div class=" text-md self-center">{$i18n.t('Controls')}</div>
 			<button
-				class="self-center"
+				type="button"
+				class="focus-ring flex size-8 items-center justify-center rounded-lg hover:bg-base-100 dark:hover:bg-base-800"
 				aria-label={$i18n.t('Close chat controls')}
 				on:click={() => {
 					dispatch('close');
@@ -111,7 +112,7 @@
 				<Collapsible
 					title={$i18n.t('System Prompt')}
 					bind:open={showSystemPrompt}
-					onChange={setOpen('systemPrompt')}
+					onChange={setOpen(embed ? 'systemPrompt' : 'sidebar.systemPrompt')}
 					buttonClassName={compactSectionButtonClass}
 					chevronClassName="size-2.5"
 					chevronStrokeWidth="2"
@@ -120,10 +121,10 @@
 						<textarea
 							bind:value={params.system}
 							on:change={() => onParamChange('system', params.system)}
-							class={($settings?.highContrastMode ?? false)
+							class={!embed || ($settings?.highContrastMode ?? false)
 								? systemPromptTextareaClass
 								: compactSystemPromptTextareaClass}
-							rows="3"
+							rows={embed ? 3 : 6}
 							placeholder={$i18n.t('Enter system prompt')}
 							aria-label={$i18n.t('System Prompt')}
 						/>
@@ -135,6 +136,7 @@
 				<Collapsible
 					title={$i18n.t('Advanced Params')}
 					bind:open={showAdvancedParams}
+					onChange={embed ? () => {} : setOpen('sidebar.advanced')}
 					buttonClassName={compactSectionButtonClass}
 					chevronClassName="size-2.5"
 					chevronStrokeWidth="2"
@@ -145,6 +147,7 @@
 					>
 						<div class="[&>div]:space-y-0 [&>div>div]:py-0">
 							<AdvancedParams
+								showDefaults={!embed}
 								admin={$user?.role === 'admin'}
 								custom={true}
 								bind:params

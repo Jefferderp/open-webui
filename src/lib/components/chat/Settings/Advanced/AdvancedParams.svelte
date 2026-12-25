@@ -18,6 +18,7 @@
 	export let admin = false;
 	// Allows parameters outside the built-in list (saved to params.custom_params).
 	export let custom = false;
+	export let showDefaults = false;
 	export let layout: 'stack' | 'grid' = 'stack';
 
 	export let params: any = {};
@@ -696,8 +697,11 @@
 		{/if}
 	</div>
 
-	<!-- Model parameters that are set. Custom resets to Default, which removes the row. -->
-	{#each setParams as param (param.key)}
+	<!-- The sidebar also lists unset parameters. Rendering them must not set overrides. -->
+	{#each showDefaults ? available : setParams as param (param.key)}
+		{#if params?.[param.key] == null}
+			{@render defaultRow(labelOf(param), param.tip, $i18n.t('Default'), () => addParam(param.key))}
+		{:else}
 		<div>
 			{@render removableRow(labelOf(param), param.tip, false, () => setParam(param.key, null))}
 			{#if param.kind === 'bool'}
@@ -762,6 +766,7 @@
 				</div>
 			{/if}
 		</div>
+		{/if}
 	{/each}
 
 	{#each customParams as name (name)}

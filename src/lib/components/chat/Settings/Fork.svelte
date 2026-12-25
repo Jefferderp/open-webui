@@ -11,6 +11,11 @@
 			'Open chats and pages directly instead of in workspace tabs.'
 		],
 		[
+			'sidebarControls',
+			'Chat controls in the right sidebar',
+			'Use the sliders in the chat header for the system prompt, temperature and other chat settings instead of the composer pop-up.'
+		],
+		[
 			'chatPin',
 			'Pin from the chat menu',
 			'Pin or unpin the current chat without opening the sidebar.'

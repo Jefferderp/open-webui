@@ -25,9 +25,11 @@
 	export let selectedModels: string[] = [];
 	export let chatFiles: any[] = [];
 	export let params: Record<string, any> = {};
+	export let sidebarControls = false;
 	export let onParamChange: (key: string, value: unknown) => void = () => {};
 	let controlsOpen = false;
-	$: controlsAllowed = $user?.role === 'admin' || ($user?.permissions?.chat?.controls ?? true);
+	$: controlsAllowed =
+		!sidebarControls && ($user?.role === 'admin' || ($user?.permissions?.chat?.controls ?? true));
 	let saving = false;
 	$: modelControls = $settings?.params?.model_controls ?? {};
 	let active: {
