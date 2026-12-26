@@ -28,8 +28,8 @@ class ActivityTest(unittest.IsolatedAsyncioTestCase):
             for chat_id, extra in zip(ids, [
                 {'done': False, 'meta': {'response_started_at': 123.5}},
                 {'done': True, 'error': {'content': 'private'}},
-                {'done': True, 'usage': {'incomplete': True}},
-                {'done': True}, {'done': True},
+                {'done': True, 'meta': {'response_interrupted': True}},
+                            {'done': True, 'usage': {'incomplete': True}}, {'done': True},
             ]):
                 await ChatMessages.upsert_message('reply', chat_id, 'me', {
                     'role': 'assistant', 'timestamp': 12, 'content': 'private', **extra,

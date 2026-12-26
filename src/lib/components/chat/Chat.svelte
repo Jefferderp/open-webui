@@ -106,7 +106,7 @@
 	} from '$lib/utils';
 	import { announce } from '$lib/utils/announce';
 	import { AudioQueue } from '$lib/utils/audio';
-	import { serverQueue, updateQueue, type QueueUpdate } from './queueControls';
+	import { mergeLiveReply, serverQueue, updateQueue, type QueueUpdate } from './queueControls';
 	import { RealtimeCall, getBridgeTurnState, type BridgeSubmission } from '$lib/utils/realtime';
 	import { acquireWakeLock } from '$lib/utils/wakeLock';
 	import { routeAvatarAnimation } from '$lib/utils/voice-avatar';
@@ -3933,11 +3933,13 @@
 						!message.done &&
 						typeof loadedSequence === 'number' &&
 						(localSequence === undefined || loadedSequence > localSequence);
-					if (initialHistory.messages[messageId] !== message && !loadedNewer)
-						chatContent.history.messages[messageId] = {
-							...chatContent.history.messages[messageId],
-							...message
-						};
+					if (initialHistory.messages[messageId] !== message && !loadedNewer) {
+						const loaded = loadedMessages[messageId];
+						chatContent.history.messages[messageId] =
+							enhancedQueue && loaded?.role === 'assistant' && loaded.done === false
+								? mergeLiveReply(loaded, message, initialHistory.messages[messageId]?.childrenIds)
+								: { ...loaded, ...message };
+					}
 				}
 				if (history.currentId !== initialHistory.currentId)
 					chat.current_message_id = history.currentId;

@@ -1,5 +1,28 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { serverQueue, updateQueue } from './queueControls';
+import { mergeLiveReply, serverQueue, updateQueue } from './queueControls';
+
+describe('queue reload racing a streamed delta', () => {
+	const live = {
+		role: 'assistant', content: 'newer text', childrenIds: ['removed', 'local'],
+		meta: { run_id: 'r', queue_paused: true }
+	};
+	const loaded = { role: 'assistant', content: 'old', childrenIds: ['remote'], meta: { run_id: 'r' } };
+
+	it('takes server children and resume state without losing a new local child or token', () => {
+		const result = mergeLiveReply(loaded, live, ['removed']);
+		expect(result.childrenIds).toEqual(['remote', 'local']);
+		expect(result.content).toBe('newer text');
+		expect(result.meta.queue_paused).not.toBe(true);
+		expect(live.meta.queue_paused).toBe(true);
+	});
+
+	it('keeps a remote pause and does not duplicate an acknowledged child', () => {
+		const paused = { ...loaded, childrenIds: ['local'], meta: { queue_paused: true } };
+		const result = mergeLiveReply(paused, { ...live, meta: {} }, ['removed']);
+		expect(result.meta.queue_paused).toBe(true);
+		expect(result.childrenIds).toEqual(['local']);
+	});
+});
 
 afterEach(() => {
 	vi.unstubAllGlobals();

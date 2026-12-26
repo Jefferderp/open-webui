@@ -1723,6 +1723,7 @@ async def chat_completion(
                 # A historical response without a recorded start remains unknown.
                 response_meta = dict(message.get('meta') or {})
                 response_meta.pop('response_ended_at', None)
+                response_meta.pop('response_interrupted', None)
                 if run_id:
                     response_meta['run_id'] = run_id
                 message['meta'] = response_meta
@@ -1833,6 +1834,8 @@ async def chat_completion(
                                 if message is not None:
                                     response_meta = dict(message.get('meta') or {})
                                     response_meta.setdefault('response_ended_at', time.time())
+                                    if fork_enabled(user, 'sidebarActivity'):
+                                        response_meta['response_interrupted'] = True
                                     message['meta'] = response_meta
                                     message['done'] = True
                         event_emitter = await get_event_emitter(metadata)

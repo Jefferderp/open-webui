@@ -19,6 +19,18 @@ from open_webui.socket.main import sio
 
 
 class QueueTest(unittest.IsolatedAsyncioTestCase):
+    async def test_response_activity_preserves_reply_metadata(self):
+        await Chats.upsert_message_to_chat_by_id_and_message_id(
+            self.chat, 'r', {'meta': {'model_name': 'Test model', 'queue_paused': True}}
+        )
+        await Chats.upsert_message_to_chat_by_id_and_message_id(
+            self.chat, 'r', {'meta': {'response_interrupted': False, 'response_ended_at': 34}}
+        )
+        reply = (await ChatMessages.get_messages_map_by_chat_id(self.chat))['r']
+        self.assertEqual(reply['meta'].get('model_name'), 'Test model')
+        self.assertTrue(reply['meta']['queue_paused'])
+        self.assertFalse(reply['meta']['response_interrupted'])
+
     async def asyncSetUp(self):
         self.chat = str(uuid4())
         self.user = NS(id='owner', name='Owner', role='user', archived_at=None)

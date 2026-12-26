@@ -31,7 +31,7 @@ type ChatEvent = {
 			done?: boolean;
 			error?: unknown;
 			last_read_at?: number;
-			usage?: { incomplete?: boolean };
+			interrupted?: boolean;
 		};
 	};
 };
@@ -194,7 +194,7 @@ export function createSidebarActivity(
 			state.details.set(id, { ...row, status: 'failed', unread: false });
 		} else if (
 			(data.type === 'chat:runs:cancel' ||
-				(data.type === 'chat:completion' && payload?.usage?.incomplete)) &&
+				(data.type === 'chat:completion' && payload?.interrupted)) &&
 			row.status !== 'failed'
 		) {
 			state.details.set(id, { ...row, status: 'interrupted', unread: false });

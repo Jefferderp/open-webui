@@ -490,7 +490,7 @@ class ChatTable:
                 queued,
                 ChatMessage.done,
                 ChatMessage.error,
-                ChatMessage.usage['incomplete'].as_boolean(),
+                ChatMessage.meta['response_interrupted'].as_boolean(),
                 ChatMessage.meta['response_started_at'].as_string(),
                 ChatMessage.created_at,
             )
@@ -1297,7 +1297,7 @@ class ChatTable:
             existing_meta = existing_meta if isinstance(existing_meta, dict) else {}
             incoming_meta = message.get('meta')
             if isinstance(incoming_meta, dict):
-                if set(incoming_meta) <= {'voice', 'run_id', 'response_started_at', 'response_ended_at'}:
+                if set(incoming_meta) <= {'voice', 'run_id', 'response_started_at', 'response_ended_at', 'response_interrupted'}:
                     message = {**message, 'meta': {**existing_meta, **incoming_meta}}
                 else:
                     message = {

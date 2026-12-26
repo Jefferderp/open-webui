@@ -230,6 +230,16 @@ test('live terminal states survive stale bootstrap, reset on retry, and read cle
 	store.configure(null);
 });
 
+test('missing token accounting does not interrupt a finished reply', async () => {
+	const store = createSidebarActivity(async () => ({}), writable({}));
+	store.configure('me');
+	store.watch('main', chats);
+	await flush();
+	store.event(event('chat:completion', { done: true, usage: { incomplete: true } }));
+	assert.equal(activityFor(get(store), { id: 'a' }, true).status, 'completed');
+	store.configure(null);
+});
+
 test('new turn replaces interrupted time, incomplete replies never show a success check', async () => {
 	const store = createSidebarActivity(
 		async () => ({ a: { started: 12, status: 'unfinished', message_id: 'old' } }),
@@ -244,7 +254,7 @@ test('new turn replaces interrupted time, incomplete replies never show a succes
 	assert.ok(started > 12);
 	store.event(start);
 	assert.equal(activityFor(get(store), chats[0]).started, started);
-	store.event(event('chat:completion', { done: true, usage: { incomplete: true } }));
+	store.event(event('chat:completion', { done: true, interrupted: true }));
 	assert.equal(activityFor(get(store), { id: 'a' }, true).status, 'interrupted');
 	store.configure(null);
 });

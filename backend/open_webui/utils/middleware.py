@@ -7171,8 +7171,12 @@ async def streaming_chat_response_handler(response, ctx):
 
                 current_output = full_output()
                 title = await Chats.get_chat_title_by_id(metadata['chat_id']) if save_to_chat else ''
+                # usage.incomplete describes missing token accounting, not a stopped reply.
+                track_activity = save_to_chat and fork_enabled(user, 'sidebarActivity')
+                interrupted = finish_reason in {'length', 'content_filter', 'incomplete', 'failed', 'error'}
                 data = {
                     'done': True,
+                    **({'interrupted': interrupted} if track_activity else {}),
                     'output': current_output,
                     'title': title,
                     **({'usage': usage} if usage else {}),
@@ -7186,7 +7190,10 @@ async def streaming_chat_response_handler(response, ctx):
                         metadata['message_id'],
                         {
                             'done': True,
-                            'meta': {'response_ended_at': time.time()},
+                            'meta': {
+                                'response_ended_at': time.time(),
+                                **({'response_interrupted': interrupted} if track_activity else {}),
+                            },
                             'output': current_output,
                             **({'usage': usage} if usage else {}),
                         },
@@ -7260,6 +7267,7 @@ async def streaming_chat_response_handler(response, ctx):
                             {
                                 'done': True,
                                 'output': cancelled_output,
+                                **({'meta': {'response_interrupted': True}} if fork_enabled(user, 'sidebarActivity') else {}),
                                 **({'usage': {**usage, 'incomplete': True}} if usage else {}),
                             },
                         )

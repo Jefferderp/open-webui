@@ -1,6 +1,24 @@
 import { WEBUI_API_BASE_URL } from '$lib/constants';
 import { isSavedChatId } from '$lib/utils/chatId';
 
+// A token can land while loadChat is fetching another client's queue change.
+// Keep the live text, but use the fetched links and pause state. Preserve children
+// added locally since the fetch began, not older links removed by the server.
+type Reply = { childrenIds?: string[]; meta?: { queue_paused?: boolean; [key: string]: unknown } };
+export function mergeLiveReply<T extends Reply, U extends Reply>(
+	loaded: T,
+	live: U,
+	previous: string[] = []
+) {
+	const added = (live.childrenIds ?? []).filter((id) => !previous.includes(id));
+	return {
+		...loaded,
+		...live,
+		childrenIds: [...new Set([...(loaded.childrenIds ?? []), ...added])],
+		meta: { ...loaded.meta, ...live.meta, queue_paused: loaded.meta?.queue_paused }
+	};
+}
+
 export type ServerQueue = {
 	chatId: string;
 	parentId: string;
