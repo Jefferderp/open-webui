@@ -105,7 +105,7 @@ async def steer_queued_messages(request, user, output, ended):
                             for message in (user_message, assistant_message)
                         },
                     },
-                    'currentId': assistant_message['id'],
+                    'currentId': turn['current_id'],
                 },
             }
         )

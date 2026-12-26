@@ -321,11 +321,26 @@ async def insert_queued_turn(
                 'timestamp': now,
             }
             user_message['childrenIds'] = [assistant_message['id']]
+            # Native agents can accept an internal report mid-turn. Move the
+            # waiting queue (never its text) along the same active branch.
+            enhanced = fork_enabled(user, 'enhancedQueue')
+            active = chat.current_message_id == reply_id
+            if active and enhanced:
+                if (reply.get('meta') or {}).pop('queue_paused', False):
+                    assistant_message['meta'] = {**assistant_meta, 'queue_paused': True}
+                waiting = [m for m in messages.values() if m.get('parentId') == reply_id and pending_user_turn(m)]
+                for item in sorted(waiting, key=_queue_position):
+                    item['parentId'] = assistant_message['id']
+                    assistant_message['childrenIds'].append(item['id'])
+                    await ChatMessages.upsert_message(item['id'], chat_id, user.id, item, db=session)
+            detached = queued_ids.union(assistant_message['childrenIds'])
             reply['childrenIds'] = [
-                *(child_id for child_id in reply.get('childrenIds', []) if child_id not in queued_ids),
+                *(child_id for child_id in reply.get('childrenIds', []) if child_id not in detached),
                 user_message['id'],
             ]
-            chat.current_message_id = assistant_message['id']
+            if active or not enhanced:
+                chat.current_message_id = assistant_message['id']
+            current_id = chat.current_message_id
             chat.updated_at = now
             await ChatMessages.delete_message_ids_by_chat_id(chat_id, queued_ids, db=session)
             await ChatMessages.upsert_message(reply_id, chat_id, user.id, reply, db=session)
@@ -335,6 +350,7 @@ async def insert_queued_turn(
         'user_message': user_message,
         'assistant_message': assistant_message,
         'children_ids': reply['childrenIds'],
+        'current_id': current_id,
     }
 
 

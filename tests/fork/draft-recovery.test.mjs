@@ -5,6 +5,55 @@ import { draftSync, draftStorage } from '../../src/lib/components/chat/drafts.ts
 const noop = () => {};
 const row = (prompt, version = 3) => ({ version, prompt, files: [] });
 
+test('expiry during live recovery restores the cleared checkpoint for the current owner', async () => {
+	const data = new Map(), store = memoryStorage(data);
+	const open = (text) => draftStorage('a', 'chat-input', store, text);
+	const gate = Promise.withResolvers();
+	const sync = draftSync(() => gate.promise, noop, noop, () => true, open('A'));
+	const read = sync.refresh();
+	sync.change('AB', []);
+	data.clear();
+	sync.close(false, true);
+	gate.reject(401);
+	await read;
+	assert.equal(open().local, 'AB');
+});
+
+test('typing before initial GET retains both existing unresolved alternatives across reload', async () => {
+	const store = memoryStorage();
+	const open = () => draftStorage('a', 'chat-input', store);
+	open().savePair('A', 'B');
+	const gate = Promise.withResolvers();
+	const reviews = [];
+	const sync = draftSync(() => gate.promise, noop, noop, () => true, {
+		...open(), review: (...choices) => reviews.push(choices)
+	});
+	const read = sync.refresh();
+	sync.change('', []);
+	sync.change('C', []);
+	gate.resolve(row('D'));
+	await read;
+	assert.deepEqual(reviews, [[row('D'), 'C', 'B', 'A']]);
+	const restored = open();
+	assert.deepEqual([restored.local, restored.saved, restored.off], ['C', 'B', 'A']);
+});
+
+test('a second GET rejecting after review opens cannot freeze the recovery dialog', async () => {
+	const store = memoryStorage();
+	const gates = [Promise.withResolvers(), Promise.withResolvers()];
+	let n = 0;
+	const applied = [];
+	const sync = draftSync(() => gates[n++].promise, d => applied.push(d.prompt), noop,
+		() => true, draftStorage('a', 'chat-input', store, 'A'));
+	const first = sync.refresh(), second = sync.refresh();
+	gates[0].resolve(row('B'));
+	await first;
+	gates[1].reject(403);
+	await second;
+	await sync.resolve('server');
+	assert.deepEqual(applied, ['B']);
+});
+
 function memoryStorage(data = new Map()) {
 	return {
 		getItem: (k) => data.get(k) ?? null,
@@ -61,6 +110,93 @@ test.each([200, 401, 403, 409])('closed recovery PUT (%s) cannot replace newer l
 	second.close(false);
 });
 
+test.each([false, true])('overlapping navigation failures retain newest text (newest first: %s)', async (reverse) => {
+	const store = memoryStorage();
+	const open = () => draftStorage('a', 'chat-input', store);
+	const attempts = [];
+	for (const text of ['first', 'second']) {
+		const gate = Promise.withResolvers();
+		const recovery = open();
+		let writing = false;
+		const sync = draftSync(async (body) => {
+			if (!body) return row('server');
+			writing = true;
+			return gate.promise;
+		}, noop, noop, () => true, recovery);
+		await sync.refresh();
+		sync.change(text, []);
+		// If navigation exposed the first checkpoint, explicitly choose the new text.
+		const write = recovery.local !== undefined ? sync.resolve('local') : sync.flush();
+		assert.ok(writing);
+		sync.close(true);
+		attempts.push(async () => { gate.reject(503); await write; });
+	}
+	for (const fail of reverse ? attempts.reverse() : attempts) await fail();
+	assert.equal(open().local, 'second');
+});
+
+test('an explicitly cleared draft survives a failed navigation flush', async () => {
+	const store = memoryStorage();
+	const open = () => draftStorage('a', 'chat-input', store);
+	const gate = Promise.withResolvers();
+	const sync = draftSync(async (body) => body ? gate.promise : row('server'), noop, noop, () => true, open());
+	await sync.refresh();
+	sync.change('', []);
+	const write = sync.flush();
+	sync.close(true);
+	gate.reject(503);
+	await write;
+	assert.equal(open().local, '');
+});
+
+test('late success cannot delete newer OFF-mode text after resolving a draft', async () => {
+	const store = memoryStorage();
+	const open = () => draftStorage('a', 'chat-input', store);
+	const gate = Promise.withResolvers();
+	const sync = draftSync(async (body) => body ? gate.promise : row('server'), noop, assert.fail,
+		() => true, draftStorage('a', 'chat-input', store, 'before'));
+	await sync.refresh();
+	const resolving = sync.resolve('local');
+	sync.close(true);
+	store.setItem(open().inputKey, JSON.stringify({ prompt: 'newer OFF edit' }));
+	gate.resolve(row('before', 4));
+	await resolving;
+	assert.equal(open().local, 'newer OFF edit');
+});
+
+test.each([503, new TypeError('offline')])('last draft flush fails after navigating away: %s', async (error) => {
+	const store = memoryStorage();
+	const open = () => draftStorage('a', 'chat-input', store);
+	const gate = Promise.withResolvers();
+	const sync = draftSync(async (body) => body ? gate.promise : row('server'), noop, noop, () => true, open());
+	await sync.refresh();
+	sync.change('last unsent edit', []);
+	const write = sync.flush();
+	sync.close(true);
+	gate.reject(error);
+	await write;
+	assert.equal(open().local, 'last unsent edit');
+});
+
+test('older successful recovery cannot disable saves in a reopened composer', async () => {
+	const store = memoryStorage();
+	const open = () => draftStorage('a', 'chat-input', store);
+	const gate = Promise.withResolvers();
+	const first = draftSync(async body => body ? gate.promise : row('server'), noop, assert.fail,
+		() => true, draftStorage('a', 'chat-input', store, 'original'));
+	await first.refresh();
+	const writing = first.resolve('local');
+	first.close(true);
+	const second = draftSync(async () => row('server'), noop, assert.fail, () => true, open());
+	second.change('', []);
+	gate.resolve(row('original', 4));
+	await writing;
+	second.change('new writing', []);
+	assert.equal(open().local, 'new writing');
+	assert.equal(open().saved, 'original');
+	second.close(false);
+});
+
 test('account teardown during re-enable cannot uncover stale pre-debounce OFF text', async () => {
 	const store = memoryStorage();
 	const open = (live) => draftStorage('a', 'chat-input', store, live);
@@ -73,6 +209,32 @@ test('account teardown during re-enable cannot uncover stale pre-debounce OFF te
 	await reading;
 	sync.close(false, true);
 	assert.equal(open().local, '');
+	assert.equal(open().saved, undefined);
+});
+
+test.each([401, 403])('expired clear remains available for review after %i', async status => {
+	const store = memoryStorage();
+	const open = () => draftStorage('a', 'chat-input', store);
+	const sync = draftSync(async body => {
+		if (body) throw status;
+		return row('previous');
+	}, noop, noop, () => true, open());
+	await sync.refresh();
+	sync.change('', []);
+	await sync.flush();
+	sync.close(false, true);
+	assert.equal(open().local, '');
+});
+
+test('live re-enable keeps both unresolved copies alongside current text', () => {
+	const store = memoryStorage();
+	const open = live => draftStorage('a', 'chat-input', store, live);
+	open().savePair('B', 'A');
+	store.setItem(open().inputKey, JSON.stringify({prompt:'stale'}));
+	for (const recovery of [open('C'), open()]) {
+		assert.deepEqual(new Set([recovery.local, recovery.saved, recovery.off]), new Set(['A', 'B', 'C']));
+		assert.equal(recovery.local, 'C');
+	}
 });
 
 test('only this owner and chat see OFF input or recovery; ignore unowned legacy data', () => {

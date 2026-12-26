@@ -139,18 +139,60 @@ def pending_user_turn(message: dict) -> bool:
     )
 
 
-def transcript_copy(source: dict) -> dict:
+def clone_transcript(source: dict, user, *, shared: dict | None = None) -> dict:
+    # Shared views redact other authors' metadata. Inspect the original for
+    # queue ownership, but only ever copy the viewer's permitted transcript.
+    view = shared if shared is not None else source
+    if not fork_enabled(user, 'enhancedQueue'):
+        history = ((source.get('history') or {}).get('messages') or {}).values()
+        flat = source.get('messages') or []
+        if not any(
+            pending_user_turn(row) and ('queue_position' in row['meta'] or row['meta'].get('queue_settings'))
+            for rows in (history, flat) for row in rows
+        ):
+            return view
+    return transcript_copy(source, view=view)
+
+
+def transcript_copy(source: dict, *, view: dict | None = None) -> dict:
     """A cloned transcript has no running task and must not inherit executable work."""
     from copy import deepcopy
 
-    result = deepcopy(source)
+    result = deepcopy(view if view is not None else source)
     history = result.get('history') or {}
     messages = history.get('messages') or {}
-    removed = {mid for mid, row in messages.items() if pending_user_turn(row)}
+    original = (source.get('history') or {}).get('messages') or {}
+    # Idle processing accepts legacy internal leaves even without a status.
+    # Use history to distinguish them from reports that already got a reply.
+    def pending(row):
+        if row.get('role') != 'user':
+            return False
+        meta = row.get('meta') or {}
+        return meta.get('status') == 'pending' or (
+            meta.get('internal') is True and not row.get('childrenIds')
+            and (meta.get('type') == 'timer' or (
+                meta.get('type') in ('subagent', 'process', 'message') and meta.get('status') is None
+            ))
+        )
+
+    removed = {mid for mid, row in original.items() if pending(row)}
+    tip = history.get('currentId')
+    seen = set()
+    while tip in removed and tip in messages and tip not in seen:
+        seen.add(tip)
+        tip = messages[tip].get('parentId')
+    if seen:
+        history['currentId'] = tip if tip in messages and tip not in removed else None
+    if isinstance(result.get('messages'), list):
+        flat = result['messages']
+        originals = source['messages']
+        removed.update(m['id'] for m in originals if m.get('id') and m['id'] not in original and pending(m))
+        result['messages'] = [
+            row for row, raw in zip(flat, originals, strict=True)
+            if row.get('id') not in removed and (row.get('id') in original or not pending(raw))
+        ]
     for mid in removed:
-        del messages[mid]
-    if 'messages' in result and isinstance(result['messages'], list):
-        result['messages'] = [m for m in result['messages'] if m.get('id') not in removed and not pending_user_turn(m)]
+        messages.pop(mid, None)
     for row in [*messages.values(), *(result.get('messages') or [])]:
         if removed and row.get('childrenIds'):
             row['childrenIds'] = [mid for mid in row['childrenIds'] if mid not in removed]
@@ -160,11 +202,12 @@ def transcript_copy(source: dict) -> dict:
                 meta.pop(key, None)
             # A copied tool request has no owning run. Keep the transcript but
             # never offer the original approval or replay an unfinished job.
-            approvals = _pending_approvals(row.get('output'))
+            approvals = _unresolved_calls(row.get('output'))
             if row.get('done') is False or approvals:
                 for item in approvals:
                     item['status'] = 'incomplete'
                     item.pop('approved', None)
+                    item.pop('agent_resolution', None)
                 row['done'] = True
                 row['meta'] = {**meta, 'response_interrupted': True}
     return result
@@ -271,16 +314,19 @@ def cancelled_meta(user) -> dict:
     return meta
 
 
-def _pending_approvals(output):
+def _unresolved_calls(output):
+    from open_webui.utils.tool_approval import pending_tool_calls
+
     if not isinstance(output, list):
         return []
-    items = [item for item in output if isinstance(item, dict)]
-    results = {item.get('call_id') for item in items if item.get('type') == 'function_call_output'}
-    return [
-        item for item in items
-        if has_pending_tool_approval([item]) and not item.get('agent_resolution')
-        and (item.get('call_id') or item.get('id')) not in results
-    ]
+    return pending_tool_calls([item for item in output if isinstance(item, dict)])
+
+
+def _retire_calls(calls):
+    for call in calls:
+        call['status'] = 'incomplete' if call.get('status') == 'in_progress' else 'rejected'
+        call.pop('approved', None)
+        call.pop('agent_resolution', None)
 
 
 async def cancel_pending_approval(chat, message_id, snapshot, user) -> list | None:
@@ -288,8 +334,10 @@ async def cancel_pending_approval(chat, message_id, snapshot, user) -> list | No
     from copy import deepcopy
     from open_webui.models.chat_messages import ChatMessage
 
-    expected = _pending_approvals(snapshot.get('output'))
-    if not expected:
+    # An unanswered approval enables Stop, but a sibling may already be
+    # approved and queued. Fence and retire the entire unresolved set.
+    expected = _unresolved_calls(snapshot.get('output'))
+    if not any(has_pending_tool_approval([call]) and not call.get('agent_resolution') for call in expected):
         return None
     async with Chats._chat_transaction(chat.id) as (db, locked_chat):
         if not locked_chat or locked_chat.user_id != chat.user_id:
@@ -304,12 +352,10 @@ async def cancel_pending_approval(chat, message_id, snapshot, user) -> list | No
 
         # A tool decision can commit before Continue assigns its new run_id.
         output = deepcopy(reply.output)
-        pending = _pending_approvals(output)
+        pending = _unresolved_calls(output)
         if pending != expected:
             return None
-        for item in pending:
-            item['status'] = 'rejected'
-            item.pop('approved', None)
+        _retire_calls(pending)
         reply.output = output
         reply.done = True
         if flags := cancelled_meta(user):
@@ -332,6 +378,10 @@ async def finalize_cancelled_reply(metadata, user, *, output=None, usage=None) -
         reply.update(done=True, meta={**meta, **cancelled_meta(user)})
         if output is not None:
             reply['output'] = output
+        # Stop may arrive between a tool's result commit and its socket event.
+        # Retire unexecuted decisions in the same transaction as done=True.
+        if reply['meta'].get('queue_cancelled'):
+            _retire_calls(_unresolved_calls(reply.get('output')))
         if usage:
             reply['usage'] = {**usage, 'incomplete': True}
     return True

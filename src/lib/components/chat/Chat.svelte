@@ -7065,13 +7065,13 @@
 			<div class="max-h-32 overflow-auto whitespace-pre-wrap break-words">{draftReview.local || '(empty)'}</div>
 			{#if draftReview.saved !== undefined}
 				<h3 class="font-medium">Previously saved browser text</h3>
-				<div class="max-h-32 overflow-auto whitespace-pre-wrap break-words">{draftReview.saved}</div>
+				<div class="max-h-32 overflow-auto whitespace-pre-wrap break-words">{draftReview.saved || '(empty)'}</div>
 				<button class="underline" on:click={() => syncedDraft?.resolve('saved')}>Replace server draft with previously saved text</button>
 			{/if}
 			{#if draftReview.off !== undefined}
-				<h3 class="font-medium">Text saved while sync was off</h3>
+				<h3 class="font-medium">Other browser copy</h3>
 				<div class="max-h-32 overflow-auto whitespace-pre-wrap break-words">{draftReview.off || '(empty)'}</div>
-				<button class="underline" on:click={() => syncedDraft?.resolve('off')}>Use text saved while sync was off</button>
+				<button class="underline" on:click={() => syncedDraft?.resolve('off')}>Replace server draft with this copy</button>
 			{/if}
 			<h3 class="font-medium">Server draft ({draftReview.attachments} attachments)</h3>
 			<div class="max-h-32 overflow-auto whitespace-pre-wrap break-words">{draftReview.server || '(empty)'}</div>

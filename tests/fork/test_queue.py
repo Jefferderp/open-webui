@@ -459,6 +459,40 @@ class QueueTest(unittest.IsolatedAsyncioTestCase):
                 self.events.assert_not_awaited()
                 self.assertEqual(self.stop_result['message'], 'No runs found.')
 
+    async def test_no_runs_stop_retires_approved_sibling_only_with_waiting_decision(self):
+        from open_webui.utils.tool_approval import pending_tool_calls
+
+        approved = {'type': 'function_call', 'call_id': 'a', 'status': 'queued', 'approved': True,
+                    'agent_resolution': {'action': 'approve'}}
+        waiting = {'type': 'function_call', 'call_id': 'b', 'status': 'requires_approval'}
+        resolved = [{**approved, 'call_id': 'old'}, {'type': 'function_call_output', 'call_id': 'old'}]
+        await ChatMessages.upsert_message('r', self.chat, self.user.id, {'output': [*resolved, approved]})
+        self.assertEqual(await self.stop_without_runs(), self.before_stop)
+        self.events.assert_not_awaited()
+
+        await ChatMessages.upsert_message('r', self.chat, self.user.id, {'output': [*resolved, approved, waiting]})
+        reply = await self.stop_without_runs()
+        self.assertTrue(reply['done'])
+        self.assertTrue(reply['meta']['queue_cancelled'])
+        self.assertEqual(reply['output'], [*resolved,
+            {'type': 'function_call', 'call_id': 'a', 'status': 'rejected'}, {**waiting, 'status': 'rejected'}])
+        self.assertEqual(pending_tool_calls(reply['output']), [])
+        self.assertEqual(self.events.await_args_list[0].args[0]['data']['output'], reply['output'])
+
+    async def test_no_runs_stop_skips_changed_approved_sibling(self):
+        approved = {'type': 'function_call', 'call_id': 'a', 'status': 'queued', 'approved': True}
+        waiting = {'type': 'function_call', 'call_id': 'b', 'status': 'requires_approval'}
+        for changed in ([{**approved, 'arguments': 'new'}], [{**approved, 'status': 'in_progress'}],
+                        [approved, {'type': 'function_call_output', 'call_id': 'a'}]):
+            with self.subTest(changed=changed):
+                await ChatMessages.upsert_message('r', self.chat, self.user.id, {
+                    'done': False, 'output': [approved, waiting], 'meta': {'run_id': 'first'},
+                })
+                reply = await self.stop_without_runs(output=[*changed, waiting])
+                self.assertEqual(reply, self.before_stop)
+                self.events.assert_not_awaited()
+                self.assertEqual(self.stop_result['message'], 'No runs found.')
+
     async def test_no_runs_stop_requires_original_approval(self):
         reply = await self.stop_without_runs(output=[{'type': 'function_call', 'status': 'pending', 'id': 'new'}])
         self.assertEqual(reply, self.before_stop)
@@ -541,6 +575,57 @@ class QueueTest(unittest.IsolatedAsyncioTestCase):
         self.user.settings = None
         await self.manage('resume', ['later'])
         self.handler.assert_awaited_once()
+
+    async def clone_payload(self, shared):
+        from copy import deepcopy
+        from open_webui.routers import chats
+
+        source = await Chats.get_chat_by_id(self.chat)
+        source.chat['messages'] = deepcopy(list(source.chat['history']['messages'].values()))
+        original = deepcopy(source.chat)
+        with (
+            patch.object(chats, 'require_chat_import_permission', AsyncMock()),
+            patch.object(chats, 'publish_event', AsyncMock()),
+            patch.object(Chats, 'import_chats', AsyncMock(return_value=[source])) as save,
+            patch.object(Chats, 'get_chat_by_id_and_user_id', AsyncMock(return_value=source)),
+            patch.object(chats.SharedChats, 'get_by_id', AsyncMock(return_value=source)),
+            patch.object(Chats, 'get_chat_by_share_id', AsyncMock(return_value=source)),
+            patch.object(chats, 'is_open_shared_chat', AsyncMock(return_value=True)),
+        ):
+            if shared:
+                reader = NS(id='reader', role='user', name='Reader', settings=self.user.settings)
+                await chats.clone_shared_chat_by_id(self.request, 'share', reader, db=None)
+            else:
+                await chats.clone_chat_by_id(self.request, chats.CloneForm(), self.chat, self.user, db=None)
+        self.assertEqual(source.chat, original)
+        return save.await_args.args[1][0].chat
+
+    async def test_off_clones_drop_previously_managed_work(self):
+        self.assertTrue(await self.enqueue('later'))
+        await self.manage('pause', ['later'])
+        self.user.settings = NS(ui={'fork': {'enhancedQueue': False}})
+        for shared in (False, True):
+            with self.subTest(shared=shared):
+                clone = await self.clone_payload(shared)
+                rows = clone['history']['messages']
+                self.assertEqual(list(rows), ['r'])
+                self.assertEqual([row['id'] for row in clone['messages']], ['r'])
+                self.assertEqual(rows['r']['childrenIds'], [])
+                self.assertNotIn('queue_paused', rows['r']['meta'])
+                self.assertTrue(rows['r']['done'])
+
+    async def test_off_clones_keep_ordinary_upstream_queue(self):
+        self.user.settings = NS(ui={'fork': {'enhancedQueue': False}})
+        self.assertTrue(await self.enqueue('legacy'))
+        for shared in (False, True):
+            with self.subTest(shared=shared):
+                clone = await self.clone_payload(shared)
+                rows = clone['history']['messages']
+                # Shared responses redact the original author's metadata.
+                self.assertEqual(rows['legacy'].get('meta'), None if shared else {'status': 'pending'})
+                self.assertEqual(rows['r']['childrenIds'], ['legacy'])
+                self.assertFalse(rows['r']['done'])
+                self.assertIn('legacy', [row['id'] for row in clone['messages']])
 
     async def test_upstream_queue(self):
         self.user.settings = NS(ui={'fork': {'enhancedQueue': False, 'sidebarActivity': False}})
@@ -659,6 +744,36 @@ class QueueTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(chat.current_message_id, 'r')
         rows = await ChatMessages.get_messages_map_by_chat_id(self.chat)
         self.assertEqual(rows['r']['childrenIds'], ['second'])
+
+    async def test_agent_steering_keeps_queued_work_and_pause_on_active_reply(self):
+        await self.enqueue('one')
+        await self.manage('pause', ['one'])
+        steering = {'id': 'steer', 'role': 'user', 'parentId': 'r', 'content': 'report',
+                    'meta': {'internal': True, 'status': 'pending', 'type': 'subagent'}}
+        await ChatMessages.upsert_message('steer', self.chat, self.user.id, steering)
+        turn = await queue.insert_queued_turn(self.chat, self.user, 'r', [steering], {'run_id': 'run'})
+        current = turn['assistant_message']['id']
+        rows = await ChatMessages.get_messages_map_by_chat_id(self.chat)
+        self.assertEqual(rows['one']['parentId'], current)
+        self.assertEqual(rows[current]['childrenIds'], ['one'])
+        self.assertNotIn('one', rows['r']['childrenIds'])
+        self.assertTrue(rows[current]['meta']['queue_paused'])
+        self.assertFalse(rows['r'].get('meta', {}).get('queue_paused'))
+        self.handler.assert_not_awaited()
+
+    async def test_cancel_after_tool_commit_retires_second_approval(self):
+        from open_webui.utils.fork_queue import finalize_cancelled_reply, held
+        output = [{'type': 'function_call', 'call_id': 'a', 'status': 'completed'},
+                  {'type': 'function_call_output', 'call_id': 'a', 'output': 'done'},
+                  {'type': 'function_call', 'call_id': 'b', 'status': 'requires_approval'}]
+        await ChatMessages.upsert_message('r', self.chat, self.user.id, {'output': output})
+        await self.enqueue('one')
+        self.assertTrue(await finalize_cancelled_reply({'chat_id': self.chat, 'message_id': 'r'}, self.user))
+        reply = (await ChatMessages.get_messages_map_by_chat_id(self.chat))['r']
+        self.assertEqual(reply['output'][:2], output[:2])
+        self.assertTrue(held(reply))
+        reply['meta']['queue_error_acknowledged'] = True
+        self.assertFalse(held(reply))
 
     async def test_no_mid_turn_steering(self):
         await self.enqueue('one')
