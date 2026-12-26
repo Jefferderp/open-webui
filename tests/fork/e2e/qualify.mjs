@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { setTimeout as delay } from 'node:timers/promises';
 import { chromium, firefox } from 'playwright-core';
+import { safety } from './safety.mjs';
 
 const [, , base, provider] = process.argv;
 const browsers = new Set();
@@ -66,6 +67,29 @@ async function act(p, suffix, action) {
 		action()
 	]);
 	assert.ok(response.ok(), `${suffix}: ${response.status()}`);
+}
+
+async function cancelAndResume(p) {
+	const start = (await state()).runs.length;
+	await act(p, '/chat/completions', () => send(p, 'hold-cancel'));
+	await until('blocked request', async () => (await state()).runs.at(-1) === 'hold-cancel');
+	await act(p, '/chat/completions', () => send(p, 'inspect-only'));
+	const queued = p.locator('form li').filter({ hasText: 'inspect-only' });
+	await queued.getByText('queue-fixture', { exact: true }).waitFor();
+	await act(p, '/cancel', () => stop(p).click());
+	await button(p, 'Resume queue').waitFor();
+	await p.getByText(/Remote tools may still be running/).first().waitFor();
+	await release('hold-cancel');
+	await p.reload();
+	await button(p, 'Resume queue').waitFor();
+	await queued.getByText('queue-fixture', { exact: true }).waitFor();
+	assert.deepEqual((await state()).runs.slice(start), ['hold-cancel']);
+	await act(p, '/queue', () => button(p, 'Resume queue').click());
+	await see(p, 'Fixture reply for inspect-only').waitFor();
+	const report = await state();
+	assert.deepEqual(report.runs.slice(start), ['hold-cancel', 'inspect-only']);
+	assert.deepEqual(report.requests.at(-1).context, ['inspect-only']);
+	console.log('Stop held the queue; resume excluded the cancelled turn from model input.');
 }
 
 async function queue() {
@@ -140,6 +164,80 @@ async function settings(p, on) {
 	await p.reload();
 	await switches.first().waitFor();
 	assert.equal(await switches.evaluateAll((list, value) => list.filter((s) => s.ariaChecked === value).length, String(on)), 8);
+}
+
+async function savedReply(p, id) {
+	return p.evaluate(async (id) => {
+		const r = await fetch(`/api/v1/chats/${id}`);
+		const { chat } = await r.json();
+		return Object.values(chat.history.messages).find((m) => m.role === 'assistant');
+	}, id);
+}
+
+async function startChat(p, prompt) {
+	await p.goto(base);
+	// A new editor may accept text before it finishes restoring the draft.
+	// Wait for this exact edit to sync before submitting once.
+	const saved = p.waitForResponse((r) => r.ok() && r.request().method() === 'PUT' &&
+		new URL(r.url()).pathname.endsWith('/chats/drafts/new') && r.request().postDataJSON().prompt === prompt);
+	await write(p, prompt);
+	await saved;
+	assert.equal(await draft(p), prompt);
+	await act(p, '/chat/completions', () => p.locator('#send-message-button').click());
+	await p.waitForURL('**/c/*');
+}
+
+async function checkActivity(p, prompt, expected, queueEnabled = false) {
+	await startChat(p, prompt);
+	const id = new URL(p.url()).pathname.split('/').pop();
+	await until('saved reply for ' + prompt, async () => (await savedReply(p, id))?.done);
+	const reply = await savedReply(p, id);
+	const interrupted = expected === 'interrupted';
+	assert.equal(reply.meta.response_interrupted, interrupted);
+	assert.equal(reply.meta.queue_incomplete, queueEnabled && interrupted ? true : undefined);
+	const status = await p.evaluate(async (id) => {
+		const r = await fetch('/api/v1/chats/sidebar/activity', {
+			method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ids: [id] })
+		});
+		return (await r.json())[id]?.status;
+	}, id);
+	assert.equal(status, expected);
+	return reply;
+}
+
+async function activityAndHandoffs(p) {
+	const setQueue = async (enabled) => {
+		await p.goto(base + '/settings/fork');
+		const sw = p.locator('#fork-enhancedQueue-control');
+		await sw.waitFor();
+		assert.equal(await sw.getAttribute('aria-checked'), String(!enabled));
+		assert.equal(await p.locator('#fork-sidebarActivity-control').getAttribute('aria-checked'), 'true');
+		await act(p, '/user/settings/update', () => sw.click());
+		await until('queue preference', async () => (await sw.getAttribute('aria-checked')) === String(enabled) && await sw.isEnabled());
+	};
+	await setQueue(false);
+	// The hold-eof barrier was released earlier. This reply ends after one chunk.
+	await checkActivity(p, 'hold-eof', 'interrupted');
+	console.log('Truncated reply marked interrupted with enhanced queue disabled.');
+
+	await p.route(base + '/api/chat/completions', (route) => {
+		const payload = route.request().postDataJSON();
+		payload.features = { ...payload.features, code_interpreter: true };
+		payload.params = { ...payload.params, function_calling: 'legacy' };
+		return route.continue({ postData: JSON.stringify(payload) });
+	});
+	for (const enabled of [false, true]) {
+		if (enabled) await setQueue(true);
+		for (const mode of ['stop', 'eof', 'damaged']) {
+			const key = `handoff-${enabled}-${mode}`;
+			const start = (await state()).runs.length;
+			const reply = await checkActivity(p, key, mode === 'stop' ? 'completed' : 'interrupted', enabled);
+			assert.deepEqual((await state()).runs.slice(start), [key, key + '-final']);
+			assert.ok(reply.output.some((item) => item.type === 'open_webui:code_interpreter'));
+			assert.ok(JSON.stringify(reply.output).includes('final marker'));
+			console.log('Verified interpreter handoff:', key);
+		}
+	}
 }
 
 async function optionsAndStop(p) {
@@ -263,6 +361,12 @@ try {
 	console.log('Truncated stream paused across reload, explicit resume ran once.');
 	await closeAll();
 	await offlineQueue();
+	await closeAll();
+	await activityAndHandoffs(await open(chromium));
+	await closeAll();
+	await cancelAndResume(await open(chromium));
+	await closeAll();
+	await safety(await open(chromium), { base, provider, state, release, until, act, button, see, send, startChat });
 	assert.deepEqual(errors, []);
 } catch (e) {
 	console.error('Browser errors:', errors);

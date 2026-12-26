@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { getAccessToken } from '$lib/stores/session';
+	import { WEBUI_API_BASE_URL } from '$lib/constants';
 	import { v4 as uuidv4 } from 'uuid';
 	import { config, settings, user as _user, mobile } from '$lib/stores';
 	import { refreshChatList } from '$lib/stores/chatList';
@@ -244,7 +245,7 @@
 
 		// If we're navigating to a different message
 		if (message.id !== messageId) {
-			history.currentId = getDeepestChildId(history, messageId);
+			await selectBranch(messageId);
 		}
 
 		await tick();
@@ -262,6 +263,47 @@
 		}
 	};
 
+	// Browsing ordinary siblings changes only the view. Keep the server's compare-and-set
+	// baseline across those hops, but not across chat loads or externally advanced turns.
+	let branch: {
+		owner: string;
+		history: typeof history;
+		view: string;
+		confirmed: string;
+		navigation: number;
+	} | null = null;
+
+	const selectBranch = async (messageId: string) => {
+		const enhanced = $settings?.fork?.enhancedQueue !== false;
+		const previous = history.currentId;
+		const next = getDeepestChildId(history, messageId, enhanced);
+		const owner = chatId;
+		if (!branch || branch.owner !== owner || branch.history !== history || branch.view !== previous) {
+			branch = { owner, history, view: previous, confirmed: previous, navigation: 0 };
+		}
+		const cursor = branch;
+		const navigation = ++cursor.navigation;
+		if (enhanced && owner && previous && next !== previous && history.messages[next]?.meta?.queue_paused) {
+			const confirmed = cursor.confirmed;
+			const token = getAccessToken();
+			const response = await fetch(`${WEBUI_API_BASE_URL}/chats/${encodeURIComponent(owner)}/queue`, {
+				method: 'POST',
+				headers: { 'Content-Type': 'application/json', ...(token && { Authorization: `Bearer ${token}` }) },
+				body: JSON.stringify({ action: 'select', parent_id: next, previous_id: confirmed, ids: [] })
+			}).catch(() => null);
+			if (owner !== chatId || cursor !== branch || cursor.history !== history) return;
+			// A successful select may outlive a local hop. Don't rewind the view or a newer selection.
+			if (response?.ok && cursor.confirmed === confirmed) cursor.confirmed = next;
+			if (cursor.navigation !== navigation || history.currentId !== previous) return;
+			if (!response?.ok) {
+				toast.warning('Could not select this paused queue. Refresh the conversation and try again.');
+				return;
+			}
+		}
+		cursor.view = next;
+		history.currentId = next;
+	};
+
 	const showPreviousMessage = async (message) => {
 		const refocus = document.activeElement?.classList.contains('previous-message-button');
 		let messageId = message.id;
@@ -273,7 +315,7 @@
 				];
 
 			if (message.id !== messageId) {
-				history.currentId = getDeepestChildId(history, messageId);
+				await selectBranch(messageId);
 			}
 		} else {
 			let childrenIds = Object.values(history.messages)
@@ -282,7 +324,7 @@
 			messageId = childrenIds[Math.max(childrenIds.indexOf(message.id) - 1, 0)];
 
 			if (message.id !== messageId) {
-				history.currentId = getDeepestChildId(history, messageId);
+				await selectBranch(messageId);
 			}
 		}
 
@@ -320,7 +362,7 @@
 				];
 
 			if (message.id !== messageId) {
-				history.currentId = getDeepestChildId(history, messageId);
+				await selectBranch(messageId);
 			}
 		} else {
 			let childrenIds = Object.values(history.messages)
@@ -330,7 +372,7 @@
 				childrenIds[Math.min(childrenIds.indexOf(message.id) + 1, childrenIds.length - 1)];
 
 			if (message.id !== messageId) {
-				history.currentId = getDeepestChildId(history, messageId);
+				await selectBranch(messageId);
 			}
 		}
 
@@ -495,7 +537,7 @@
 			delete history.messages[id];
 		});
 
-		history.currentId = getDeepestChildId(history, parentMessageId);
+		history.currentId = getDeepestChildId(history, parentMessageId, $settings?.fork?.enhancedQueue !== false);
 		history = history;
 
 		if (!$temporary) {

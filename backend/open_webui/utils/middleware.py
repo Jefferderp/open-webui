@@ -111,7 +111,13 @@ from open_webui.utils.filter import (
     process_filter_functions,
 )
 from open_webui.utils.fork_settings import fork_enabled
-from open_webui.utils.fork_queue import incomplete_non_stream, unsuccessful_chunk
+from open_webui.utils.fork_queue import (
+    cancelled_meta,
+    finalize_cancelled_reply,
+    incomplete_non_stream,
+    replayable_turns,
+    unsuccessful_chunk,
+)
 from open_webui.utils.images.connections import get_requested_image_model
 from open_webui.utils.json_codec import JSONCodec
 from open_webui.utils.mcp.apps import MCPAppResult
@@ -2240,7 +2246,7 @@ MESSAGE_REPLAY_KEYS = (
 
 
 async def load_messages_from_db(
-    chat_id: str, message_id: str, citation_source_ids: Optional[dict] = None
+    chat_id: str, message_id: str, citation_source_ids: Optional[dict] = None, *, enhanced_queue=False
 ) -> Optional[list[dict]]:
     """
     Load the message chain from DB up to message_id,
@@ -2254,6 +2260,8 @@ async def load_messages_from_db(
         return None
 
     db_messages = get_message_list(messages_map, message_id)
+    if enhanced_queue:
+        db_messages = replayable_turns(db_messages)
     if not db_messages:
         return None
 
@@ -2424,7 +2432,9 @@ async def route_chat_model(request, form_data, user, metadata, model):
     routing_form_data = form_data
     # Saved chats send only the system prompt; route on the stored conversation.
     if is_saved_chat_id(metadata.get('chat_id')) and metadata.get('user_message_id'):
-        db_messages = await load_messages_from_db(metadata['chat_id'], metadata['user_message_id'])
+        db_messages = await load_messages_from_db(
+            metadata['chat_id'], metadata['user_message_id'], enhanced_queue=fork_enabled(user, 'enhancedQueue')
+        )
         if db_messages:
             routing_form_data = {**form_data, 'messages': db_messages}
     selected_model_id, strategy = await resolve_router_model(request, model['id'], routing_form_data, user)
@@ -2483,7 +2493,9 @@ async def process_chat_payload(request, form_data, user, metadata, model):
     if is_saved_chat_id(chat_id) and user_message_id:
         # Earlier turns replay their <source> ids, so this turn's sources continue that numbering.
         metadata['citation_source_ids'] = {}
-        db_messages = await load_messages_from_db(chat_id, user_message_id, metadata['citation_source_ids'])
+        db_messages = await load_messages_from_db(
+            chat_id, user_message_id, metadata['citation_source_ids'], enhanced_queue=fork_enabled(user, 'enhancedQueue')
+        )
         if db_messages:
             # Continue: frontend sends assistant_message_id when continuing
             # an existing response. Load its content so the LLM sees prior output.
@@ -3848,9 +3860,10 @@ async def resume_tool_calls(request, form_data, user, model, metadata, message) 
             if event_emitter:
                 await event_emitter({'type': 'chat:completion', 'data': {'done': False, 'output': output}})
             return True
-        except BaseException:
+        except BaseException as exc:
             item['status'] = 'incomplete'
-            await asyncio.shield(
+            cancellation = cancelled_meta(user) if isinstance(exc, asyncio.CancelledError) else None
+            output = await asyncio.shield(
                 complete_tool_call(
                     chat_id,
                     message_id,
@@ -3871,8 +3884,15 @@ async def resume_tool_calls(request, form_data, user, model, metadata, message) 
                             }
                         ],
                     },
+                    cancellation=cancellation,
+                    run_id=metadata.get('run_id'),
                 )
             )
+            if cancellation and output is not None and event_emitter:
+                try:
+                    await event_emitter({'type': 'chat:runs:cancel', 'data': {'output': output}})
+                except Exception:
+                    log.exception('Failed to emit approved tool cancellation')
             raise
         if event_emitter:
             await event_emitter({'type': 'chat:completion', 'data': {'done': False, 'output': output}})
@@ -5433,6 +5453,8 @@ async def streaming_chat_response_handler(response, ctx):
                         )
 
                 guard_queue = save_to_chat and fork_enabled(user, 'enhancedQueue')
+                track_activity = save_to_chat and fork_enabled(user, 'sidebarActivity')
+                observe_stream = guard_queue or track_activity
                 damaged_stream = False
 
                 async def stream_body_handler(response, current_form_data):
@@ -5447,6 +5469,7 @@ async def streaming_chat_response_handler(response, ctx):
                     nonlocal stream_sequence
 
                     response_tool_calls = []
+                    interpreter_handoff = False
                     finish_reason = None
                     prior_usage = usage
                     current_usage = {}
@@ -5634,7 +5657,7 @@ async def streaming_chat_response_handler(response, ctx):
 
                         try:
                             data = JSONCodec.loads(data)
-                            if guard_queue and unsuccessful_chunk(data):
+                            if observe_stream and unsuccessful_chunk(data):
                                 damaged_stream = True
 
                             if filter_functions:
@@ -6284,6 +6307,9 @@ async def streaming_chat_response_handler(response, ctx):
                                                 tag_output = code_output
 
                                             if end:
+                                                # We close this stream ourselves before its finish chunk.
+                                                # The continuation must still provide a successful finish.
+                                                interpreter_handoff = True
                                                 break
 
                                         target_index = len(output) - 1
@@ -6333,7 +6359,7 @@ async def streaming_chat_response_handler(response, ctx):
                         except (asyncio.CancelledError, KeyboardInterrupt):
                             raise
                         except Exception as e:
-                            if guard_queue and line[5:].strip() != '[DONE]':
+                            if observe_stream and line[5:].strip() != '[DONE]':
                                 damaged_stream = True
                             done = 'data: [DONE]' in line
                             if done:
@@ -6379,9 +6405,16 @@ async def streaming_chat_response_handler(response, ctx):
                                     )
                                 reasoning_item['status'] = 'completed'
 
-                    if guard_queue and finish_reason not in ('stop', 'completed', 'tool_calls', 'function_call'):
+                    if (
+                        observe_stream
+                        and not (interpreter_handoff and not finish_reason)
+                        and finish_reason not in ('stop', 'completed', 'tool_calls', 'function_call')
+                    ):
                         damaged_stream = True
-                    incomplete = finish_reason in {'length', 'content_filter', 'incomplete', 'failed'} or damaged_stream
+                    # Activity is observational: only enhanced queues change tool handling.
+                    incomplete = finish_reason in {'length', 'content_filter', 'incomplete', 'failed'} or (
+                        guard_queue and damaged_stream
+                    )
                     if (
                         not response_tool_calls
                         and not incomplete
@@ -7190,11 +7223,10 @@ async def streaming_chat_response_handler(response, ctx):
                 current_output = full_output()
                 title = await Chats.get_chat_title_by_id(metadata['chat_id']) if save_to_chat else ''
                 # usage.incomplete describes missing token accounting, not a stopped reply.
-                track_activity = save_to_chat and fork_enabled(user, 'sidebarActivity')
                 # EOF and [DONE] close a transport, not necessarily a successful turn.
                 # Explicit user Stop takes a separate cancellation path.
-                queue_incomplete = guard_queue and (damaged_stream or finish_reason not in ('stop', 'completed'))
-                interrupted = queue_incomplete or finish_reason in {'length', 'content_filter', 'incomplete', 'failed', 'error'}
+                interrupted = damaged_stream or finish_reason not in ('stop', 'completed')
+                queue_incomplete = guard_queue and interrupted
                 data = {
                     'done': True,
                     **({'interrupted': interrupted} if track_activity else {}),
@@ -7281,19 +7313,13 @@ async def streaming_chat_response_handler(response, ctx):
                         if item.get('status') == 'in_progress' or is_running_tool_call:
                             item['status'] = 'incomplete'
 
-                    await event_emitter({'type': 'chat:runs:cancel', 'data': {'output': cancelled_output}})
-                    if save_to_chat:
-                        await Chats.upsert_message_to_chat_by_id_and_message_id(
-                            metadata['chat_id'],
-                            metadata['message_id'],
-                            {
-                                'done': True,
-                                'output': cancelled_output,
-                                **({'meta': {'response_interrupted': True}} if fork_enabled(user, 'sidebarActivity') else {}),
-                                **({'usage': {**usage, 'incomplete': True}} if usage else {}),
-                            },
-                        )
-                    await clear_response_stream(request.app.state.redis, response_stream_run_id)
+                    try:
+                        if not save_to_chat or await finalize_cancelled_reply(
+                            metadata, user, output=cancelled_output, usage=usage
+                        ):
+                            await event_emitter({'type': 'chat:runs:cancel', 'data': {'output': cancelled_output}})
+                    finally:
+                        await clear_response_stream(request.app.state.redis, response_stream_run_id)
 
                 try:
                     await asyncio.shield(save_cancelled_state())

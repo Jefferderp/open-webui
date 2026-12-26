@@ -1606,7 +1606,7 @@ export const createMessagesList = (history, messageId) => {
 	return list.reverse();
 };
 
-export const getDeepestChildId = (history, messageId) => {
+export const getDeepestChildId = (history, messageId, skipQueued = false) => {
 	let deepestId = messageId;
 	const visitedMessageIds = new Set([deepestId]);
 	let childrenIds =
@@ -1615,7 +1615,12 @@ export const getDeepestChildId = (history, messageId) => {
 			: (history.messages[deepestId]?.childrenIds ?? []);
 
 	while (childrenIds.length !== 0) {
-		const childId = childrenIds.at(-1);
+		// A queued user instruction is not a branch. Return to its assistant so the
+		// queue remains visible and can be resumed after an edit or regeneration.
+		const childId = skipQueued
+			? childrenIds.findLast((id) => history.messages[id]?.meta?.status !== 'pending')
+			: childrenIds.at(-1);
+		if (childId == null) break;
 		if (visitedMessageIds.has(childId)) {
 			console.warn('Circular dependency detected in message history', childId);
 			break;

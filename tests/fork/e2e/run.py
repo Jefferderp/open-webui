@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 import secrets
 import subprocess
 import sys
@@ -22,8 +23,12 @@ HOST = '127.0.0.1'
 WEB = f'http://{HOST}:19041'
 PROVIDER = f'http://{HOST}:19042'
 MODEL = 'queue-fixture'
-state = {'runs': [], 'titles': [], 'finished': [], 'errors': []}
-gates = {key: threading.Event() for key in ('hold-first', 'hold-stop', 'hold-off', 'hold-eof', 'hold-mobile')}
+models = [MODEL, 'queue-alternate']
+state = {'runs': [], 'titles': [], 'finished': [], 'errors': [], 'requests': [], 'closed': []}
+gates = {f'hold-{key}': threading.Event() for key in (
+    'first', 'stop', 'off', 'eof', 'mobile', 'edit', 'regenerate', 'inactive',
+    'archive', 'delete', 'clone', 'auto', 'resume', 'missing', 'cancel',
+)}
 
 
 class Provider(BaseHTTPRequestHandler):
@@ -43,21 +48,25 @@ class Provider(BaseHTTPRequestHandler):
         if path == '/runs':
             return self.respond(state)
         if path == '/v1/models':
-            return self.respond({'object': 'list', 'data': [dict(id=MODEL, object='model', created=1, owned_by='test')]})
+            data = [dict(id=model, object='model', created=1, owned_by='test') for model in models]
+            return self.respond({'object': 'list', 'data': data})
         self.send_error(404)
 
     def do_POST(self):
+        if self.path == '/hide-alternate':
+            models.remove('queue-alternate')
+            return self.respond(True)
         if self.path.startswith('/release/'):
             gates[self.path.split('/')[-1]].set()
             return self.respond(True)
         if self.path != '/v1/chat/completions':
             return self.send_error(404)
         body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
-        if body['model'] != MODEL:
+        if body['model'] not in models:
             state['errors'].append('unexpected model')
             return self.send_error(400)
         prompt = body['messages'][-1]['content']
-        meta = dict(id='chatcmpl-' + uuid4().hex, created=int(time.time()), model=MODEL)
+        meta = dict(id='chatcmpl-' + uuid4().hex, created=int(time.time()), model=body['model'])
         if not body.get('stream'):
             answer = {}
             if 'title' in prompt.lower():
@@ -68,6 +77,16 @@ class Provider(BaseHTTPRequestHandler):
             choice = dict(index=0, message=message, finish_reason='stop')
             return self.respond(dict(meta, object='chat.completion', choices=[choice]))
 
+        # Exercise the legacy parser's deliberate early break, not a code engine.
+        # A non-executable tag triggers a follow-up request without running Python.
+        handoff = re.search(r'\bhandoff-(true|false)-(stop|eof|damaged)\b', str(body['messages']))
+        if handoff:
+            key = handoff.group(0)
+            prompt = key + '-final' if key in state['runs'] else key
+        state['requests'].append(dict(
+            model=body['model'], context=[m['content'] for m in body['messages']],
+            params={key: body.get(key) for key in ('temperature', 'top_p', 'seed', 'max_tokens')},
+        ))
         state['runs'].append(prompt)
         self.send_response(200)
         self.send_header('Content-Type', 'text/event-stream')
@@ -81,6 +100,16 @@ class Provider(BaseHTTPRequestHandler):
 
         try:
             delta(dict(role='assistant', content='Fixture reply '))
+            if handoff and prompt == key:
+                if key.endswith('-damaged'):
+                    self.wfile.write(b'data: {not-json}\n\n')
+                delta(dict(content='<code_interpreter type="fixture">'))
+                delta(dict(content='fixture marker</code_interpreter>'))
+                return
+            if handoff:
+                delta(dict(content='final marker'))
+                if key.endswith('-eof'):
+                    return
             if prompt in gates and not gates[prompt].wait(180):
                 state['errors'].append('timed out: ' + prompt)
                 return
@@ -91,8 +120,10 @@ class Provider(BaseHTTPRequestHandler):
             self.wfile.write(b'data: [DONE]\n\n')
             state['finished'].append(prompt)
         except ConnectionError:
-            if prompt not in ('hold-off', 'hold-stop'):
+            if prompt not in ('hold-off', 'hold-stop', 'hold-archive', 'hold-delete', 'hold-cancel'):
                 state['errors'].append('unexpected disconnect: ' + prompt)
+        finally:
+            state['closed'].append(prompt)
 
 
 def run(tmp, provider):
@@ -128,14 +159,14 @@ def run(tmp, provider):
             if not worker.is_alive() or time.monotonic() > deadline:
                 raise RuntimeError('Wheel failed to start')
             time.sleep(0.2)
-        subprocess.run(['node', HERE / 'qualify.mjs', WEB, PROVIDER], env=browser_env, check=True, timeout=360)
+        subprocess.run(['node', HERE / 'qualify.mjs', WEB, PROVIDER], env=browser_env, check=True, timeout=600)
     finally:
         for gate in gates.values():
             gate.set()
         server.should_exit = True
         worker.join(timeout=15)
         provider.shutdown()
-        print('Provider:', state, flush=True)
+        print('Provider:', {k: v for k, v in state.items() if k not in ('requests', 'closed')}, flush=True)
     if state['errors'] or worker.is_alive():
         raise RuntimeError('Fixture or shutdown failed')
 

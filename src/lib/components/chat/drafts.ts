@@ -1,6 +1,94 @@
 type Draft = { prompt: string; files: any[] };
 type Versioned = Draft & { version: number };
 
+type Recovery = {
+	local?: string;
+	saved?: string;
+	off?: string;
+	save: (text: string) => void;
+	savePair?: (text: string, saved: string) => void;
+	review?: (remote: Versioned | null, local: string, saved?: string, off?: string) => void;
+	discard?: () => void;
+};
+
+// Never adopt an unscoped legacy input: we cannot tell who wrote it. Keep
+// recovery separate from ordinary OFF-mode restore, even in the same tab.
+export const scopedInputKey = (owner: string, key: string) => `${key}:${encodeURIComponent(owner)}`;
+
+export function draftStorage(
+	owner: string,
+	key: string,
+	storage: Storage = sessionStorage,
+	livePrompt?: string
+) {
+	const inputKey = scopedInputKey(owner, key);
+	const recoveryKey = `draft-recovery:${inputKey}`;
+	const savedKey = `draft-recovery-saved:${inputKey}`;
+	// Only a live OFF → ON transition supplies a prompt. An explicit empty
+	// string supersedes a stale OFF debounce; undefined is a fresh mount.
+	let local = livePrompt;
+	let offText: string | undefined;
+	let saved: string | undefined;
+	// A navigation flush can settle after reopening the same composer. A late
+	// success must not clear its replacement's recovery, nor a failure replace it.
+	let observed: string | null;
+	let observedSaved: string | null;
+	const unchanged = () => storage.getItem(recoveryKey) === observed && storage.getItem(savedKey) === observedSaved;
+	function save(text: string, previous?: string) {
+		try {
+			if (!unchanged()) return;
+			// Write the unseen copy first, before replacing the primary recovery.
+			if (previous !== undefined) {
+				storage.setItem(savedKey, previous);
+				observedSaved = previous;
+			}
+			// Removing an empty recovery would expose the stale OFF input again.
+			storage.setItem(recoveryKey, text);
+			observed = text;
+		} catch {
+			// Keep the in-memory choices even when storage is full.
+		}
+	}
+	try {
+		const recovered = observed = storage.getItem(recoveryKey);
+		observedSaved = storage.getItem(savedKey);
+		saved = observedSaved ?? undefined;
+		if (livePrompt !== undefined) {
+			if (recovered !== null && recovered !== livePrompt) saved ??= recovered;
+			save(livePrompt, saved);
+		} else {
+			if (recovered !== null) local = recovered;
+			const off = JSON.parse(storage.getItem(inputKey) ?? 'null')?.prompt;
+			if (typeof off === 'string' && off !== local) {
+				if (local === undefined) local = off;
+				else if (saved === undefined) saved = off;
+				else if (off !== saved) offText = off;
+			}
+		}
+	} catch {
+		// Invalid local JSON must not prevent the server read.
+	}
+	return {
+		inputKey,
+		off: offText,
+		local,
+		saved,
+		save,
+		savePair: save,
+		discard() {
+			try {
+				if (!unchanged()) return;
+				storage.removeItem(recoveryKey);
+				storage.removeItem(savedKey);
+				storage.removeItem(inputKey);
+				observed = observedSaved = null;
+			} catch {
+				// Browser storage may be blocked. The server choice still applies.
+			}
+		}
+	};
+}
+
 export function draftKey(scope: {
 	enabled: boolean;
 	owner?: string;
@@ -32,8 +120,15 @@ export function draftSync(
 	request: (body?: Versioned) => Promise<Versioned>,
 	apply: (draft: Draft) => void,
 	warn: (error: unknown, unsavedText?: string) => void,
-	enabled: () => boolean = () => true
+	enabled: () => boolean = () => true,
+	recovery?: Recovery
 ) {
+	let local = recovery?.local;
+	let editor: string | undefined;
+	let saved = recovery?.saved;
+	let edited = false;
+	let reviewed: Versioned | undefined;
+	let resolving = false;
 	let version = 0;
 	let initialRead: Promise<void> | undefined;
 	let current = snapshot('', []);
@@ -46,6 +141,25 @@ export function draftSync(
 	let conflictText: string | undefined;
 	let detached = false;
 	let timer: ReturnType<typeof setTimeout>;
+
+	function showReview(remote: Versioned, text: string) {
+		const alternative = saved !== text && saved !== remote.prompt ? saved : undefined;
+		const off = recovery?.off;
+		if (off !== undefined && off !== text && off !== remote.prompt) {
+			recovery?.review?.(remote, text, alternative, off);
+		} else recovery?.review?.(remote, text, alternative);
+	}
+
+	function preserveText(text: string) {
+		if (saved !== undefined) recovery?.savePair?.(text, saved);
+		else recovery?.save(text);
+	}
+
+	function pause() {
+		conflictText = pending?.prompt ?? local ?? conflictText ?? '';
+		if (conflictText || saved !== undefined) preserveText(conflictText);
+		stop();
+	}
 
 	function stop() {
 		clearTimeout(timer);
@@ -61,7 +175,7 @@ export function draftSync(
 			if (pending && !version && initialRead) await initialRead;
 			while (pending) {
 				// A navigation flush can outlive this editor's settings subscription.
-				if (!enabled()) return stop();
+				if (!enabled()) return pause();
 				const draft = pending;
 				try {
 					version = (await request({ version, ...draft })).version;
@@ -71,13 +185,16 @@ export function draftSync(
 					if (pending !== draft && (error === 422 || error === 413)) continue;
 					throw error;
 				}
-				if (pending === draft) pending = null;
+				if (pending === draft) {
+					pending = null;
+					if (resolving) recovery?.discard?.();
+					resolving = false;
+				}
 			}
 		} catch (error) {
 			const unsaved = pending?.prompt;
-			if (error === 409) conflictText = unsaved;
-			if (error === 409 || error === 403 || error === 401) stop();
-			if (enabled()) warn(error, error === 401 || error === 403 ? undefined : unsaved);
+			if (resolving || error === 409 || error === 403 || error === 401) pause();
+			if (enabled()) warn(error, unsaved);
 		} finally {
 			writing = false;
 		}
@@ -85,7 +202,7 @@ export function draftSync(
 	}
 
 	async function refresh(): Promise<void> {
-		if (closed || writing || localFiles) return;
+		if (closed || writing || localFiles || reviewed || !enabled()) return;
 		if (pending) return flush();
 		if (!initialRead && !version) return (initialRead = read(true));
 		return read(false);
@@ -94,6 +211,20 @@ export function draftSync(
 	async function read(initial: boolean): Promise<void> {
 		try {
 			const remote = await request();
+			if (!enabled() || reviewed) return;
+			if (local !== undefined) {
+				if (closed) return;
+				// Freeze the version shown to the user. A competing write after
+				// review must fail CAS, not silently become our new base.
+				const distinctSaved = saved !== undefined && saved !== local;
+				if (edited || distinctSaved || remote.prompt !== local || remote.files.length) {
+					reviewed = remote;
+					showReview(remote, local);
+					return;
+				}
+				local = saved = undefined;
+				recovery?.discard?.();
+			}
 			if (remote.version < version) return;
 			// GET resolves live file records. Deletion can shrink the returned
 			// list without changing the revision; never re-add from a late GET.
@@ -113,8 +244,16 @@ export function draftSync(
 		} catch (error) {
 			// An opt-out or account switch can race typing during the initial GET.
 			const active = !closed;
-			if (error === 403 || error === 401) stop();
-			if (active) warn(error);
+			if (error === 403 || error === 401) {
+				// A reopened editor may already have newer recovery text. Cancel
+				// this reader's navigation flush without re-saving its old copy.
+				if (!active) {
+					if (pending) preserveText(pending.prompt);
+					return stop();
+				}
+				pause();
+			}
+			if (active && enabled()) warn(error, conflictText);
 		}
 	}
 
@@ -125,9 +264,48 @@ export function draftSync(
 			if (revision > version) return refresh();
 		},
 		flush,
+		resolve(choice: 'local' | 'server' | 'saved' | 'off') {
+			if (!reviewed || local === undefined || closed || !enabled()) return;
+			const text = choice === 'off' ? recovery?.off : choice === 'saved' ? saved : local;
+			if (text === undefined) return;
+			const remote = reviewed;
+			version = remote.version;
+			const next = choice === 'server' ? remote : snapshot(text, []);
+			local = reviewed = saved = undefined;
+			recovery?.review?.(null, text);
+			current = snapshot(next.prompt, next.files);
+			apply(next);
+			if (choice === 'server') {
+				recovery?.discard?.();
+				if (notified > version) return refresh();
+				return;
+			}
+			resolving = true;
+			pending = current;
+			return flush();
+		},
 		recoveryText: () => conflictText,
 		change(prompt: string, files: any[]) {
-			if (!detached && conflictText !== undefined) conflictText = prompt;
+			if (detached || !enabled()) return;
+			if (local !== undefined) {
+				// A blank mount isn't a deletion. Text typed into that blank editor
+				// is independent of the unseen browser copy; keep both for review.
+				if (editor === undefined && prompt !== local) saved ??= local;
+				const changed = prompt !== (editor ?? '');
+				editor = prompt;
+				if (files.length) edited = true;
+				if (!changed || prompt === local) return;
+				edited = true;
+				local = prompt;
+				if (conflictText !== undefined) conflictText = prompt;
+				preserveText(prompt);
+				if (reviewed) showReview(reviewed, local);
+				return;
+			}
+			if (conflictText !== undefined && conflictText !== prompt) {
+				conflictText = prompt;
+				recovery?.save(prompt);
+			}
 			if (closed) return;
 			const next = snapshot(prompt, files);
 			const blocked = localFiles;
@@ -142,14 +320,23 @@ export function draftSync(
 			timer = setTimeout(flush, 500);
 		},
 		clear() {
+			if (local !== undefined || !enabled()) return;
+			if (!detached && conflictText) {
+				conflictText = '';
+				recovery?.save('');
+			}
 			if (closed) return;
 			current = pending = snapshot('', []);
 			localFiles = false;
 			return flush();
 		},
-		close(save: boolean) {
+		close(save: boolean, preserve = !enabled()) {
 			detached = true;
 			clearTimeout(timer);
+			// The fetch interceptor can sign out, clear sessionStorage and
+			// destroy the composer *before* returning a 401 to read/flush.
+			const unsaved = pending?.prompt ?? local ?? conflictText;
+			if (preserve && (unsaved || local !== undefined)) preserveText(unsaved ?? '');
 			if (!closed && save) void flush();
 			else pending = null;
 			closed = true;

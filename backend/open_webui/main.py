@@ -270,6 +270,7 @@ from open_webui.utils.chat_variables import (
 )
 from open_webui.utils.embeddings import generate_embeddings
 from open_webui.utils.fork_settings import fork_enabled
+from open_webui.utils.fork_queue import cancel_pending_approval, finalize_cancelled_reply
 from open_webui.utils.headers import get_headers_and_cookies
 from open_webui.utils.images.connections import migrate_legacy_image_config
 from open_webui.utils.json_codec import JSONCodec
@@ -1203,7 +1204,7 @@ async def chat_completion(
                 model_info and model_info.base_model_id and model_info.base_model_id not in request.app.state.MODELS
             )
 
-            if missing_base_model and ENABLE_CUSTOM_MODEL_FALLBACK:
+            if missing_base_model and ENABLE_CUSTOM_MODEL_FALLBACK and not getattr(request.state, 'strict_queue_model', False):
                 fallback_model_id = next(
                     (
                         model_id.strip()
@@ -1334,6 +1335,10 @@ async def chat_completion(
             'folder_id': form_data.pop('folder_id', None),
             'filter_ids': form_data.pop('filter_ids', []),
             'tool_ids': form_data.get('tool_ids', None),
+            # Queue admission precedes middleware's skill resolution. Keep the
+            # selection for this turn; dispatch still checks access to each skill.
+            'skill_ids': form_data.get('skill_ids'),
+            'machine_id': machine_id_of(model.get('agent')) or form_data.get('machine_id'),
             'files': form_data.get('files', None),
             'features': form_data.get('features', {}),
             'variables': form_data.get('variables', {}),
@@ -1611,7 +1616,7 @@ async def chat_completion(
                         from open_webui.utils.subagents import queue_user_message
 
                         # A pending message belongs to the server until its own turn starts.
-                        if await queue_user_message(request, chat_id, user, user_message, parent_id):
+                        if await queue_user_message(request, chat_id, user, user_message, parent_id, submission=metadata):
                             if not fork_enabled(user, 'enhancedQueue') and user_message.get('parentId') != parent_id:
                                 event_emitter = await get_event_emitter(
                                     {**metadata, 'message_id': user_message['id']}, update_db=False
@@ -1630,7 +1635,7 @@ async def chat_completion(
                         metadata['user_message_id'] = message.get('parentId')
                     else:
                         turn = await Chats.insert_chat_turn(
-                            chat_id, user, user_message, message_ids,
+                            chat_id, user, user_message, message_ids, submission=metadata,
                             respect_pause=not (metadata['internal'] or metadata.get('automation_id') or metadata.get('regeneration_message_id')),
                         )
                         if turn.get('queued'):
@@ -1729,9 +1734,12 @@ async def chat_completion(
                 response_meta.pop('response_ended_at', None)
                 response_meta.pop('response_interrupted', None)
                 response_meta.pop('queue_incomplete', None)
+                response_meta.pop('queue_cancelled', None)
                 response_meta.pop('queue_error_acknowledged', None)
                 if run_id:
                     response_meta['run_id'] = run_id
+                else:
+                    response_meta.pop('run_id', None)
                 message['meta'] = response_meta
                 message['done'] = False
                 message['error'] = None
@@ -1834,16 +1842,8 @@ async def chat_completion(
 
                     async def emit_cancel_event():
                         if is_saved_chat_id(metadata.get('chat_id')) and metadata.get('message_id'):
-                            async with Chats.edit_message_output(
-                                metadata['chat_id'], metadata['message_id']
-                            ) as message:
-                                if message is not None:
-                                    response_meta = dict(message.get('meta') or {})
-                                    response_meta.setdefault('response_ended_at', time.time())
-                                    if fork_enabled(user, 'sidebarActivity'):
-                                        response_meta['response_interrupted'] = True
-                                    message['meta'] = response_meta
-                                    message['done'] = True
+                            if not await finalize_cancelled_reply(metadata, user):
+                                return
                         event_emitter = await get_event_emitter(metadata)
                         if event_emitter:
                             await event_emitter({'type': 'chat:runs:cancel'})
@@ -2383,23 +2383,9 @@ async def cancel_runs_by_chat_id_endpoint(request: Request, chat_id: str, user=D
             if message.get('role') != 'assistant' or message.get('done') is not False:
                 continue
 
-            output = message.get('output')
-            if isinstance(output, list):
-                for item in output:
-                    if item.get('type') == 'function_call' and item.get('status') in {
-                        'pending',
-                        'queued',
-                        'requires_approval',
-                    }:
-                        item['status'] = 'rejected'
-                        item.pop('approved', None)
-
-            await Chats.upsert_message_to_chat_by_id_and_message_id(
-                chat_id,
-                message_id,
-                {'done': True, **({'output': output} if isinstance(output, list) else {})},
-                touch=False,
-            )
+            output = await cancel_pending_approval(chat, message_id, message, user)
+            if output is None:
+                continue
             result = {
                 'status': True,
                 'message': 'Finalized pending approval message.',

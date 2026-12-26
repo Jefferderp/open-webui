@@ -1379,7 +1379,7 @@ class ChatTable:
         if metadata_row is not None:
             return metadata_row[0]
 
-    async def insert_chat_turn(self, chat_id, user, user_message, message_ids, *, respect_pause=True):
+    async def insert_chat_turn(self, chat_id, user, user_message, message_ids, *, respect_pause=True, submission=None):
         from fastapi import HTTPException
 
         if not await self.has_chat_access(chat_id, user, permission='write'):
@@ -1420,6 +1420,10 @@ class ChatTable:
                 # Check under the same lock as insertion: a stale browser may not
                 # know about a pause that committed while the request was in flight.
                 parent = messages.get(parent_id) or {}
+                if parent.get('role') == 'user' and (parent.get('meta') or {}).get('status') == 'pending':
+                    # An old browser can select a pending leaf when changing branches.
+                    # Never let a subsequent send include unapproved text in the prompt.
+                    raise HTTPException(409, 'Cannot reply to a queued message. Refresh this chat.')
                 if (respect_pause and chat.user_id == user.id
                     and parent.get('role') == 'assistant' and (parent.get('meta') or {}).get('queue_paused')):
                     from open_webui.utils.fork_settings import fork_enabled
@@ -1435,7 +1439,7 @@ class ChatTable:
                                 return {'queued': True}
                             raise HTTPException(409, 'Message already exists. Refresh before retrying.')
                         rows = await ChatMessages.get_messages_map_by_chat_id(chat_id, db=db) or {}
-                        await append_queued_message(db, chat, user, user_message, parent, rows, True)
+                        await append_queued_message(db, chat, user, user_message, parent, rows, True, submission)
                         return {'queued': True}
                 message = existing or (
                     dict(user_message)

@@ -584,6 +584,14 @@ async def update_user_settings_by_session_user(
 
     user = await Users.update_user_settings_by_id(user.id, updated_user_settings, db=db)
     if user:
+        if isinstance(ui_settings, dict) and ('fork' in ui_settings or 'enableMessageQueue' in ui_settings):
+            # Invalidate only. Do not broadcast the user's settings or draft content.
+            from open_webui.socket.main import sio
+
+            try:
+                await sio.emit('fork:preferences', {}, room=f'user:{user.id}')
+            except Exception:
+                log.exception('Could not notify clients of changed preferences')
         await publish_event(
             request,
             EVENTS.USER_SETTINGS_UPDATED,

@@ -33,7 +33,7 @@
 		[
 			'enhancedQueue',
 			'Sequential queue and controls',
-			'Send one message per turn in saved personal chats. Finish or clear queues before turning this off: Open WebUI may combine messages or interrupt a reply.'
+			'Send one message per turn in saved personal chats. Finish or clear queues before switching off. Existing saved items are held until you turn this back on and resume. New messages use upstream batching.'
 		],
 		[
 			'serverDrafts',

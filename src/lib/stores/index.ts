@@ -8,6 +8,7 @@ import { APP_NAME } from '$lib/constants';
 import { type Writable, derived, get, writable } from 'svelte/store';
 import type { CommentTarget } from '$lib/apis/comments';
 import type { Team } from '$lib/apis/teams';
+import type { QueueSelection } from '$lib/components/chat/queueModels';
 import type { ModelConfig } from '$lib/apis';
 import type { Banner } from '$lib/types';
 import type { FolderDetails } from './folderStates';
@@ -290,7 +291,14 @@ export const homeBuiltins = derived(
 
 export const audioQueue = writable<AudioQueue | null>(null);
 export const chatRequestQueues: Writable<
-	Record<string, { id: string; prompt: string; files: any[]; error?: string }[]>
+	Record<string, {
+		id: string;
+		prompt: string;
+		files: any[];
+		error?: string;
+		modelIds?: string[];
+		selection?: QueueSelection;
+	}[]>
 > = writable({});
 
 export type ChannelQueuedMessage = {

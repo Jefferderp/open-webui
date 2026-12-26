@@ -244,6 +244,12 @@ const context = {
 };
 
 describe('server queue controls', () => {
+	it('warns that remote tools may still be running after cancellation, not ordinary pause', () => {
+		const reply = { ...context.reply, done: true, meta: { queue_paused: true } };
+		expect(serverQueue({ ...context, reply })?.cancelled).toBeFalsy();
+		const stopped = { ...reply, meta: { ...reply.meta, queue_cancelled: true } };
+		expect(serverQueue({ ...context, reply: stopped })?.cancelled).toBe(true);
+	});
 	it('uses only ordered persisted pending IDs and supports pausing before the first enqueue', () => {
 		expect(serverQueue(context)).toEqual({
 			chatId: 'chat',

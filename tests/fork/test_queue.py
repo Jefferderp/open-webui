@@ -18,6 +18,112 @@ from open_webui.utils import subagents as queue
 from open_webui.socket.main import sio
 
 
+class CancellationTest(unittest.IsolatedAsyncioTestCase):
+    @classmethod
+    def setUpClass(cls):
+        import open_webui.main as main
+        from open_webui.utils import middleware
+
+        cls.main, cls.middleware = main, middleware
+
+    async def asyncSetUp(self):
+        self.user = NS(id='owner', name='Owner', role='admin', settings=NS(ui={}))
+        state = NS(MODELS={'test': {'id': 'test', 'owned_by': 'openai'}}, redis=None)
+        self.request = NS(app=NS(state=state), state=NS(internal=True), headers={}, client=None)
+        self.emit = AsyncMock()
+        self.enterContext(patch.object(Chats, 'require_chat_creation_permission', AsyncMock()))
+        for name in ('publish_event', 'emit_chat_list_event', 'get_model_info', 'check_model_access'):
+            self.enterContext(patch.object(self.main, name, AsyncMock(return_value=None)))
+        self.enterContext(patch.object(self.main, 'get_event_emitter', AsyncMock(return_value=self.emit)))
+        self.enterContext(patch.object(self.middleware, 'get_event_emitter_and_caller',
+                                       AsyncMock(return_value=(self.emit, None))))
+        for name in ('get_system_oauth_token', 'get_filter_functions', 'publish_chat_finished_event',
+                     'outlet_filter_handler'):
+            self.enterContext(patch.object(self.middleware, name, AsyncMock(return_value=None)))
+        self.enterContext(patch.object(self.middleware, 'log_model_usage'))
+        self.enterContext(patch.object(queue, 'has_upcoming_reply', AsyncMock(return_value=False)))
+
+        async def payload(request, form, user, metadata, model):
+            self.chat = metadata['chat_id']
+            self.run_id = metadata['run_id']
+            metadata['enabled_filter_ids'] = []
+            form['messages'] = [{'role': 'user', 'content': 'Question'}]
+            return form, metadata, [], False
+
+        self.enterContext(patch.object(self.main, 'process_chat_payload', payload))
+
+    async def cancel(self, *, stream=True, during_stream=False, continued=False):
+        from starlette.responses import StreamingResponse
+
+        async def interrupt(*args):
+            if continued:
+                async with Chats.edit_message_output(self.chat, 'r') as reply:
+                    reply.update(done=False, meta={'run_id': 'new'}, output=[{'type': 'message', 'id': 'new'}])
+            self.before = await Chats.get_message_by_id_and_message_id(self.chat, 'r')
+            raise asyncio.CancelledError
+
+        async def body():
+            yield b'data: {"choices":[{"delta":{"content":"Reply"}}]}\n\n'
+            if during_stream:
+                await interrupt()
+            yield b'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n'
+            yield b'data: [DONE]\n\n'
+
+        response = StreamingResponse(body(), media_type='text/event-stream') if stream else {
+            'choices': [{'message': {'content': 'Reply'}, 'finish_reason': 'stop'}],
+        }
+        with (
+            patch.object(self.main, 'chat_completion_handler', AsyncMock(return_value=response)),
+            patch.object(self.middleware, 'background_tasks_handler', interrupt),
+        ):
+            with self.assertRaises(asyncio.CancelledError):
+                await self.main.chat_completion(self.request, {
+                    'model': 'test', 'parent_id': None, 'session_id': 'session', 'id': 'r', 'stream': stream,
+                    'user_message': {'role': 'user', 'id': 'q', 'content': 'Question'},
+                }, self.user)
+        self.cancels = [c.args[0] for c in self.emit.await_args_list if c.args[0]['type'] == 'chat:runs:cancel']
+        return await ChatMessages.get_messages_map_by_chat_id(self.chat)
+
+    async def test_background_cancel_keeps_completed_turn(self):
+        from open_webui.utils.fork_queue import replayable_turns
+        for stream in (True, False):
+            with self.subTest(stream=stream):
+                self.emit.reset_mock()
+                rows = await self.cancel(stream=stream)
+                self.assertTrue(self.before['done'])
+                self.assertIn('response_ended_at', self.before['meta'])
+                self.assertEqual(self.before['output'][0]['content'][0]['text'], 'Reply')
+                self.assertEqual([m['id'] for m in replayable_turns([rows['q'], rows['r']])], ['q', 'r'])
+                self.assertEqual(rows['r']['meta'], self.before['meta'])
+                self.assertEqual(rows['r']['output'], self.before['output'])
+                self.assertFalse(self.cancels)
+
+    async def test_old_stream_cancel_cannot_finalize_continuation(self):
+        for during_stream in (True, False):
+            with self.subTest(during_stream=during_stream):
+                self.emit.reset_mock()
+                rows = await self.cancel(during_stream=during_stream, continued=True)
+                self.assertFalse(rows['r']['done'])
+                self.assertEqual(rows['r']['meta'], {'run_id': 'new'})
+                self.assertEqual(rows['r']['output'], self.before['output'])
+                self.assertFalse(self.cancels)
+
+    async def test_stop_during_stream_guards_partial_reply(self):
+        from open_webui.utils.fork_queue import held, replayable_turns
+        rows = await self.cancel(during_stream=True)
+        reply = rows['r']
+        self.assertFalse(self.before['done'])
+        self.assertTrue(reply['done'])
+        self.assertEqual(reply['meta']['run_id'], self.run_id)
+        self.assertTrue(reply['meta']['queue_cancelled'])
+        self.assertTrue(reply['meta']['response_interrupted'])
+        self.assertIn('response_ended_at', reply['meta'])
+        self.assertEqual(reply['output'][0]['status'], 'incomplete')
+        self.assertTrue(held(reply))
+        self.assertEqual(replayable_turns([rows['q'], reply]), [])
+        self.assertTrue(self.cancels)
+
+
 class QueueTest(unittest.IsolatedAsyncioTestCase):
     def test_unsafe_stream_events_survive_synthetic_stop(self):
         from open_webui.utils.fork_queue import unsuccessful_chunk
@@ -121,6 +227,23 @@ class QueueTest(unittest.IsolatedAsyncioTestCase):
             self.request, self.chat, self.user.id, {'model_id': 'test'}, reply_id='r'
         )
 
+    async def test_cancelled_turn_is_not_replayed_after_manual_resume(self):
+        self.user.settings = NS(ui={'fork': {'sidebarActivity': False}})
+        await ChatMessages.upsert_message('old', self.chat, self.user.id, {
+            'id': 'old', 'role': 'user', 'content': 'cancelled instruction', 'childrenIds': ['r'],
+        })
+        await self.enqueue('inspect')
+        await self.finish(parentId='old', content='', meta={'queue_cancelled': True})
+        self.handler.assert_not_awaited()
+        rows = await ChatMessages.get_messages_map_by_chat_id(self.chat)
+        self.assertTrue(rows['r']['meta']['queue_paused'])
+        await self.manage('resume', ['inspect'])
+        self.handler.assert_awaited_once()
+        sent = self.handler.await_args.args[1]
+        self.assertEqual([m['content'] for m in sent['messages']], ['inspect'])
+        self.assertTrue(self.handler.await_args.args[0].state.strict_queue_model)
+        self.assertIn('old', await ChatMessages.get_messages_map_by_chat_id(self.chat))
+
     async def test_retry_does_not_dispatch_a_paused_turn(self):
         await self.manage('pause', [])
         await self.enqueue('retry')
@@ -155,6 +278,20 @@ class QueueTest(unittest.IsolatedAsyncioTestCase):
         self.handler.assert_not_awaited()
         await self.manage('resume', ['stale'])
         self.handler.assert_awaited_once()
+
+    async def test_paused_user_item_is_not_a_parent(self):
+        await self.enqueue('waiting')
+        await self.manage('pause', ['waiting'])
+        await self.finish()
+        with patch.object(Chats, 'has_chat_access', AsyncMock(return_value=True)):
+            with self.assertRaisesRegex(Exception, '409'):
+                await Chats.insert_chat_turn(
+                    self.chat, self.user, {'id': 'new', 'parentId': 'waiting', 'content': 'next'},
+                    [{'message_id': 'answer', 'model_id': 'test', 'meta': {}, 'modelName': 'test'}],
+                )
+        rows = await ChatMessages.get_messages_map_by_chat_id(self.chat)
+        self.assertNotIn('new', rows)
+        self.assertEqual(rows['waiting']['meta']['status'], 'pending')
 
     async def test_empty_pause_survives_completion_and_first_enqueue(self):
         await self.manage('pause', [])
@@ -278,6 +415,82 @@ class QueueTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(failed['meta']['queue_paused'])
         self.assertEqual(rows['b']['meta']['status'], 'pending')
 
+    async def stop_without_runs(self, **changes):
+        import open_webui.main as main
+        from open_webui.models.chat_messages import ChatMessage
+
+        # Let the other tab commit between Stop's candidate read and its write.
+        async def snapshot(chat_id):
+            rows = await ChatMessages.get_messages_map_by_chat_id(chat_id)
+            async with Chats._chat_transaction(chat_id) as (db, chat):
+                row = await db.get(ChatMessage, f'{chat_id}-r')
+                for key, value in changes.items():
+                    setattr(row, key, value)
+            self.before_stop = await Chats.get_message_by_id_and_message_id(chat_id, 'r')
+            return rows
+
+        self.events = AsyncMock()
+        with (
+            patch.object(main, 'list_run_ids_by_item_id', AsyncMock(return_value=[])),
+            patch.object(main, 'get_event_emitter', AsyncMock(return_value=self.events)),
+            patch.object(Chats, 'get_messages_map_by_chat_id', snapshot),
+        ):
+            self.stop_result = await main.cancel_runs_by_chat_id_endpoint(self.request, self.chat, self.user)
+        return await Chats.get_message_by_id_and_message_id(self.chat, 'r')
+
+    async def test_no_runs_stop_skips_stale_approval(self):
+        call = {'type': 'function_call', 'status': 'pending', 'call_id': 'tool'}
+        for change in (
+            {'meta': {'run_id': 'next'}, 'output': [{'type': 'message', 'id': 'new'}], 'done': True},
+            {'meta': {'run_id': 'next'}},
+            {'done': True},
+            {'output': [{**call, 'approved': True, 'status': 'queued'}]},
+            {'output': [call, {'type': 'function_call_output', 'call_id': 'tool'}]},
+            {'output': [{**call, 'call_id': 'replacement'}]},
+            {'role': 'user'},
+            {'user_id': 'other'},
+        ):
+            with self.subTest(change=change):
+                await ChatMessages.upsert_message('r', self.chat, self.user.id, {
+                    'role': 'assistant', 'done': False, 'output': [call], 'meta': {'run_id': 'first'},
+                })
+                reply = await self.stop_without_runs(**change)
+                self.assertEqual(reply, self.before_stop)
+                self.events.assert_not_awaited()
+                self.assertEqual(self.stop_result['message'], 'No runs found.')
+
+    async def test_no_runs_stop_requires_original_approval(self):
+        reply = await self.stop_without_runs(output=[{'type': 'function_call', 'status': 'pending', 'id': 'new'}])
+        self.assertEqual(reply, self.before_stop)
+        self.events.assert_not_awaited()
+
+    async def test_no_runs_stop_rejects_pending_approval_and_holds_queue(self):
+        from open_webui.utils.fork_queue import held
+
+        await self.enqueue('a')
+        call = {'type': 'function_call', 'status': 'requires_approval', 'call_id': 'tool'}
+        await ChatMessages.upsert_message('r', self.chat, self.user.id, {
+            'output': [call], 'meta': {'run_id': 'first'},
+        })
+        note = {'type': 'message', 'id': 'note'}
+        reply = await self.stop_without_runs(output=[note, call], meta={'run_id': 'first', 'model_name': 'Test'})
+        self.assertTrue(reply['done'])
+        self.assertEqual(reply['output'], [note, {**call, 'status': 'rejected'}])
+        self.assertEqual(reply['meta']['model_name'], 'Test')
+        self.assertTrue(reply['meta']['queue_cancelled'])
+        self.assertTrue(held(reply))
+        self.assertEqual([c.args[0] for c in self.events.await_args_list], [
+            {'type': 'chat:completion', 'data': {'done': True, 'output': reply['output']}},
+            {'type': 'chat:runs:cancel'},
+            {'type': 'chat:active', 'data': {'active': False}},
+        ])
+        await queue.process_pending_internal_messages(
+            self.request, self.chat, self.user.id, {'model_id': 'test'}, reply_id='r'
+        )
+        self.handler.assert_not_awaited()
+        await self.manage('resume', ['a'])
+        self.handler.assert_awaited_once()
+
     async def test_intervention_blocks_queue(self):
         await self.enqueue('a')
         await self.finish(output=[{'type': 'function_call', 'status': 'requires_approval', 'call_id': 'tool'}])
@@ -305,6 +518,30 @@ class QueueTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(list(rows), ['r'])
         self.assertEqual(rows['r']['childrenIds'], [])
 
+    async def test_disabled_fork_never_converts_existing_paused_work_to_steering_or_batches(self):
+        await self.enqueue('first')
+        await self.enqueue('second')
+        await self.manage('pause', ['first', 'second'])
+        self.user.settings = NS(ui={'fork': {'enhancedQueue': False}})
+        steering = await queue.get_queued_messages(self.chat, self.user.id, 'r')
+        await self.finish()
+        self.handler.assert_not_awaited()
+        self.assertEqual(steering, [])
+        rows = await ChatMessages.get_messages_map_by_chat_id(self.chat)
+        self.assertTrue(rows['r']['meta']['queue_paused'])
+        self.assertEqual([rows[mid]['meta']['status'] for mid in ('first', 'second')], ['pending'] * 2)
+
+    async def test_mode_change_preserves_unpaused_work_for_review(self):
+        await self.enqueue('later')
+        self.user.settings = NS(ui={'fork': {'enhancedQueue': False}})
+        await self.finish()
+        self.handler.assert_not_awaited()
+        rows = await ChatMessages.get_messages_map_by_chat_id(self.chat)
+        self.assertTrue((rows['r'].get('meta') or {}).get('queue_paused'))
+        self.user.settings = None
+        await self.manage('resume', ['later'])
+        self.handler.assert_awaited_once()
+
     async def test_upstream_queue(self):
         self.user.settings = NS(ui={'fork': {'enhancedQueue': False, 'sidebarActivity': False}})
         for key in ['a', 'b']:
@@ -319,6 +556,33 @@ class QueueTest(unittest.IsolatedAsyncioTestCase):
         )
         form = self.handler.await_args.args[1]
         self.assertEqual(set(form['user_message']['content'].split('\n\n')), {'a', 'b'})
+
+    async def test_archive_pauses_even_on_success(self):
+        await self.enqueue('pending')
+        async with Chats._chat_transaction(self.chat) as (_, chat):
+            chat.archived = True
+        await self.finish()
+        self.handler.assert_not_awaited()
+        rows = await ChatMessages.get_messages_map_by_chat_id(self.chat)
+        self.assertTrue(rows['r']['meta']['queue_paused'])
+        self.assertEqual(rows['pending']['meta']['status'], 'pending')
+        with self.assertRaisesRegex(Exception, '409'):
+            await self.manage('resume', ['pending'])
+
+    async def test_inactive_branch_cannot_claim_turn(self):
+        await self.enqueue('pending')
+        await ChatMessages.upsert_message('other', self.chat, self.user.id, {
+            'id': 'other', 'role': 'assistant', 'done': True, 'content': 'alternate', 'timestamp': 2,
+        })
+        async with Chats._chat_transaction(self.chat) as (_, chat):
+            chat.current_message_id = 'other'
+        await self.finish()
+        with patch.object(queue, 'has_active_runs', AsyncMock(return_value=False)):
+            await queue.process_pending_internal_messages(self.request, self.chat, self.user.id, {'model_id': 'test'})
+        self.handler.assert_not_awaited()
+        rows = await ChatMessages.get_messages_map_by_chat_id(self.chat)
+        self.assertTrue(rows['r']['meta']['queue_paused'])
+        self.assertEqual(rows['pending']['parentId'], 'r')
 
     async def test_fifo_and_duplicate_completion(self):
         for key in ['z', 'a', 'b']:

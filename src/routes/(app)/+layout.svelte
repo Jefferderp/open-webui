@@ -62,7 +62,7 @@
 	import { parseSettingsPath, settingsPath } from '$lib/utils/settings-routes';
 
 	const i18n = getContext('i18n');
-	const getUserSettings = getContext<(token: string) => Promise<any>>('getUserSettings');
+	const getUserSettings = getContext<(token: string, refresh?: boolean) => Promise<any>>('getUserSettings');
 	let profileUserId: string | null = null;
 	const appLayout = setContext<AppLayoutContext>('appLayout', {
 		openProfile: (userId) => (profileUserId = userId)
@@ -196,8 +196,28 @@
 			} else if (event?.data?.type === 'access:updated') void refreshAccess();
 		};
 		socketInstance?.on('events', eventHandler);
-		const unsubscribe = onSocketRestored(changed);
+		let preferenceRequest = 0;
+		const refreshPreferences = async () => {
+			const owner = $user?.id;
+			const request = ++preferenceRequest;
+			if (!owner) return;
+			const result = await getUserSettings(getAccessToken(), true).catch(() => null);
+			if (request !== preferenceRequest || owner !== $user?.id || !result?.ui) return;
+			// Keep unrelated, possibly unsaved local preferences intact.
+			settings.update((current) => ({
+				...current,
+				fork: result.ui.fork ?? {},
+				enableMessageQueue: result.ui.enableMessageQueue ?? true
+			}));
+		};
+		socketInstance?.on('fork:preferences', refreshPreferences);
+		const unsubscribe = onSocketRestored(() => {
+			changed();
+			void refreshPreferences();
+		});
 		return () => {
+			preferenceRequest++;
+			socketInstance?.off('fork:preferences', refreshPreferences);
 			socketInstance?.off('events', eventHandler);
 			unsubscribe();
 		};

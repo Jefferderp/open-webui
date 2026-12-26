@@ -5,10 +5,12 @@
 	import ChevronUp from '$lib/components/icons/ChevronUp.svelte';
 	import type { QueueChange, QueueUpdate, ServerQueue } from '../queueControls';
 	import QueuedMessageItem from './QueuedMessageItem.svelte';
+	import QueueModelLabel from './QueueModelLabel.svelte';
+	import type { QueueRow } from '../queueModels';
 
 	const i18n = getContext<any>('i18n');
 	export let queue: ServerQueue;
-	export let items: { id: string; prompt: string; files: any[] }[];
+	export let items: QueueRow[];
 	export let onUpdate: QueueUpdate;
 
 	let updating = false;
@@ -76,6 +78,12 @@
 	{/if}
 </div>
 
+{#if queue.paused && queue.cancelled}
+	<p role="status" class="px-1 py-1 text-xs text-amber-700 dark:text-amber-300">
+		{$i18n.t('Stop requested. Remote tools may still be running. Check before resuming.')}
+	</p>
+{/if}
+
 <ol>
 	{#each items as item, index (item.id)}
 		<li
@@ -101,6 +109,7 @@
 				endDrag();
 			}}
 		>
+			<QueueModelLabel label={item.modelLabel} />
 			<div class="flex items-center text-base-500">
 				{#if items.length > 1}
 					{#each [{ icon: BarsArrowUp, label: $i18n.t('Move to front'), to: 0 }, { icon: ChevronUp, label: $i18n.t('Move up'), to: index - 1 }, { icon: ChevronDown, label: $i18n.t('Move down'), to: index + 1 }] as { icon, label, to }}

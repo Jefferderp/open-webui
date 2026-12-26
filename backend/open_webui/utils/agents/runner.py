@@ -15,6 +15,8 @@ from open_webui.routers.mcp import turns
 from open_webui.utils.machines import machine_id_of
 from open_webui.models.chats import Chats
 from open_webui.utils.chat_id import is_saved_chat_id
+from open_webui.utils.fork_queue import replayable_turns
+from open_webui.utils.fork_settings import fork_enabled
 from open_webui.utils.middleware import convert_url_images_to_base64, publish_chat_finished_event
 from open_webui.utils.misc import get_message_list
 from open_webui.utils.machines import get_machine_file, get_machine_json, upload_files_to_machine
@@ -202,7 +204,11 @@ async def run(request, form_data, user, metadata, model):
         # A new native conversation starts from this branch's transcript. Saved chats send only
         # the system prompt, so the branch is read from the stored messages.
         stored = get_message_list(await Chats.get_messages_map_by_chat_id(chat.id) or {}, parent) if parent else []
-        history = [m for m in stored or messages if m.get('role') in {'user', 'assistant'}]
+        # A fully filtered branch is still authoritative; don't fall back to the request.
+        history = stored or messages
+        if stored and fork_enabled(user, 'enhancedQueue'):
+            history = replayable_turns(stored)
+        history = [m for m in history if m.get('role') in {'user', 'assistant'}]
         if stored:
             history.append(user_message)
         elif metadata.get('regeneration_message_id') and history and history[-1].get('role') == 'assistant':
@@ -254,6 +260,7 @@ async def run(request, form_data, user, metadata, model):
         options['tunnel'] = tunnel.id
         options['mcp_servers'] = [{'name': 'open-webui', 'path': '/api/v1/mcp?' + urlencode({'turn': turn})}]
     succeeded = False
+    cancelled = False
     ended = asyncio.Event()
     steering = asyncio.create_task(steer_queued_messages(request, user, output, ended))
     try:
@@ -281,6 +288,9 @@ async def run(request, form_data, user, metadata, model):
             **extra,
         )
         succeeded = True
+    except asyncio.CancelledError:
+        cancelled = True
+        raise
     finally:
         turns.pop(turn, None)
         ended.set()
@@ -291,7 +301,7 @@ async def run(request, form_data, user, metadata, model):
         for item in output.items:
             if item.get('status') in {'pending', 'in_progress'}:
                 item['status'] = 'completed' if succeeded else 'incomplete'
-        await output.flush(done=True, force=True)
+        await output.flush(done=True, force=True, cancelled=cancelled)
     try:
         title = await Chats.get_chat_title_by_id(metadata['chat_id'])
         await publish_chat_finished_event(request, user, metadata, title, output.content, output.items)

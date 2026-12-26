@@ -27,6 +27,7 @@ export type ServerQueue = {
 	confirmed: boolean;
 	running: boolean;
 	paused: boolean;
+	cancelled?: boolean;
 };
 
 type QueueSnapshot = Pick<ServerQueue, 'chatId' | 'parentId' | 'confirmed' | 'ids'> & {
@@ -91,7 +92,7 @@ export function serverQueue({
 		user_id?: string;
 		role: string;
 		done?: boolean;
-		meta?: { queue_paused?: boolean };
+		meta?: { queue_paused?: boolean; queue_cancelled?: boolean };
 	};
 	pending: {
 		id: string;
@@ -126,7 +127,8 @@ export function serverQueue({
 			Number.isInteger(meta.queue_position) || (meta.queue_position == null && saved?.has(meta))
 	);
 	const ids = pending.map((m) => m.id);
-	return { chatId, parentId: reply.id, ids, revisions, confirmed, running, paused };
+	return { chatId, parentId: reply.id, ids, revisions, confirmed, running, paused,
+		cancelled: reply.meta?.queue_cancelled };
 }
 
 export type QueueChange =

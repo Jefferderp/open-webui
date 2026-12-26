@@ -10,6 +10,8 @@ from open_webui.models.chats import Chats
 from open_webui.socket.main import get_event_emitter
 from open_webui.runs import append_response_stream, clear_response_stream, save_response_stream
 from open_webui.utils.auth import create_token
+from open_webui.utils.fork_queue import cancelled_meta
+from open_webui.utils.fork_settings import fork_enabled
 from open_webui.utils.misc import sanitize_data_for_db
 from open_webui.utils.redis import get_redis_client
 from open_webui.utils.tool_permissions import requires_tool_approval
@@ -40,7 +42,7 @@ class Output:
         # Set by agents that take messages while they work.
         self.steer = None
 
-    async def flush(self, done=False, force=False, persist=False):
+    async def flush(self, done=False, force=False, persist=False, *, cancelled=False):
         if not force and not done and time.monotonic() - self.last_flush < 0.05:
             return
         if self.emitter is None:
@@ -61,12 +63,15 @@ class Output:
             self.sequence += 1
         if persist or done:
             # Approval cards must exist in the DB before users can answer them.
-            await self.save(done=done)
+            await self.save(done=done, cancelled=cancelled)
             await clear_response_stream(self.redis, self.metadata.get('run_id'))
             self.stream_size = 0
         else:
             await self.save_stream()
         self.sent = copy.deepcopy(self.items)
+        if cancelled and fork_enabled(self.user, 'enhancedQueue'):
+            await self.emitter({'type': 'chat:runs:cancel', 'data': {'output': self.sent}})
+            return
         await self.emitter(
             {
                 'type': 'chat:completion',
@@ -142,11 +147,17 @@ class Output:
             self.sequence,
         )
 
-    async def save(self, done=False):
+    async def save(self, done=False, *, cancelled=False):
         async with self.lock:
             async with Chats.edit_message_output(self.metadata['chat_id'], self.metadata['message_id']) as message:
-                if message is None:
+                if message is None and not cancelled:
                     raise ValueError('Agent chat message no longer exists')
+                # A late provider must neither overwrite nor emit for a finished or reopened reply.
+                if (
+                    not message or message.get('role') != 'assistant' or message.get('done') is not False
+                    or (message.get('meta') or {}).get('run_id') != self.metadata.get('run_id')
+                ):
+                    raise asyncio.CancelledError('Agent no longer owns this reply')
                 # Approval responses arrive through another request/worker. Never overwrite them.
                 resolutions = {
                     i.get('call_id'): i.get('agent_resolution')
@@ -166,6 +177,11 @@ class Output:
                 )
                 if done:
                     meta['response_ended_at'] = time.time()
+                if cancelled:
+                    # The idle queue may read this row as soon as done commits.
+                    meta.update(cancelled_meta(self.user))
+                    if meta.get('queue_cancelled') and self.usage:
+                        message['usage'] = {**self.usage, 'incomplete': True}
                 message['meta'] = meta
 
     def running_from(self):

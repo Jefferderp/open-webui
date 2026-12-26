@@ -33,7 +33,7 @@ from open_webui.utils.misc import (
 )
 from open_webui.utils.models import get_filtered_models
 from open_webui.utils.fork_queue import (
-    held, mark_launch_failed, notify_after_pause, pending_user_turn, position as _queue_position, resume_settings,
+    held, mark_launch_failed, notify_after_pause, pending_user_turn, position as _queue_position, replayable_turns, resume_settings,
 )
 from open_webui.utils.fork_settings import fork_enabled
 from open_webui.utils.session_records import has_pending_tool_approval
@@ -161,13 +161,17 @@ async def notify_queue_change(chat_id: str, user_id: str, message_id: str, *, ac
         logging.getLogger(__name__).exception('Failed to notify queue change for chat %s', chat_id)
 
 
-async def append_queued_message(session, chat, user, user_message, reply, messages, enhanced):
+async def append_queued_message(session, chat, user, user_message, reply, messages, enhanced, submission=None):
     """Append under the caller's chat transaction. Notify only after commit."""
     chat_id, parent_id = chat.id, reply['id']
     # Same-second writes and partial saves can reorder childrenIds. Allocate under the DB lock.
     meta = {'status': 'pending'}
     if enhanced:
         meta['queue_position'] = max(map(_queue_position, messages.values()), default=0) + 1
+        if submission:
+            # Keep private context out of message metadata and exported/shared history.
+            await resume_settings(session, chat, user_message['id'], save=submission, item=True)
+            meta['queue_settings'] = True
     message = {
         'id': user_message['id'],
         'parentId': parent_id,
@@ -175,7 +179,7 @@ async def append_queued_message(session, chat, user, user_message, reply, messag
         'role': 'user',
         'content': user_message.get('content', ''),
         **({'files': user_message['files']} if user_message.get('files') else {}),
-        'model': reply.get('model'),
+        'model': (submission or {}).get('model_id') if enhanced and submission else reply.get('model'),
         'user_id': user.id,
         'user': {'id': user.id, 'name': user.name},
         'meta': meta,
@@ -190,7 +194,7 @@ async def append_queued_message(session, chat, user, user_message, reply, messag
 
 
 async def queue_user_message(
-    request: Request, chat_id: str, user: UserModel, user_message: dict, parent_id: str
+    request: Request, chat_id: str, user: UserModel, user_message: dict, parent_id: str, *, submission=None
 ) -> bool:
     """Queue a message at the end of the chat, which may have moved on since the browser loaded it. It is answered
     after the running reply there, with the messages already queued."""
@@ -221,7 +225,11 @@ async def queue_user_message(
                 or (reply.get('done') is False and await has_active_runs(request.app.state.redis, chat_id))
             ):
                 return False
-            await append_queued_message(session, chat, user, user_message, reply, messages, enhanced)
+            if enhanced and submission and (getattr(getattr(user, 'settings', None), 'ui', None) or {}).get('enableMessageQueue') is False:
+                from fastapi import HTTPException
+
+                raise HTTPException(409, 'Queue disabled. Reload before sending.')
+            await append_queued_message(session, chat, user, user_message, reply, messages, enhanced, submission)
     if enhanced or fork_enabled(user, 'sidebarActivity'):
         await notify_queue_change(chat_id, user.id, user_message['id'], activity_only=not enhanced)
     return True
@@ -229,6 +237,12 @@ async def queue_user_message(
 
 def is_read_while_working(meta: dict) -> bool:
     return meta.get('internal') is not True or meta.get('type') == 'message'
+
+
+def _managed_item(message: dict) -> bool:
+    # Switching modes is not permission to execute previously held work.
+    meta = message.get('meta') or {}
+    return pending_user_turn(message) and ('queue_position' in meta or bool(meta.get('queue_settings')))
 
 
 async def get_queued_messages(chat_id: str, user_id: str, reply_id: str) -> list[dict]:
@@ -247,7 +261,7 @@ async def get_queued_messages(chat_id: str, user_id: str, reply_id: str) -> list
         and message.get('parentId') == reply_id
         and (message.get('meta') or {}).get('status') == 'pending'
         # Only inter-agent messages may steer a running agent. User prompts wait for completion.
-        and (not enhanced or message['meta'].get('internal') is True)
+        and (message['meta'].get('internal') is True or (not enhanced and not _managed_item(message)))
         and is_read_while_working(message['meta'])
     ]
     # What the user wrote stays apart from what another chat sent.
@@ -396,6 +410,16 @@ async def process_pending_internal_messages(
                     or (meta.get('internal') is not True and meta.get('status') == 'pending')
                 )
             ]
+            if not enhanced:
+                # An in-flight enqueue may commit just after an opt-out. Never
+                # let legacy batching consume these rows, even on an idle pass.
+                for mid in {m.get('parentId') for m in pending if _managed_item(m)}:
+                    parent = messages.get(mid)
+                    if parent and not (parent.get('meta') or {}).get('queue_paused'):
+                        parent['meta'] = {**(parent.get('meta') or {}), 'queue_paused': True}
+                        await ChatMessages.upsert_message(mid, parent_chat_id, user_id, parent, db=session)
+                        paused.append(mid)
+                pending = [m for m in pending if not _managed_item(m)]
             if reply_id is not None:
                 pending = [
                     message
@@ -410,9 +434,10 @@ async def process_pending_internal_messages(
                     parents.add(chat.current_message_id)
                 for mid in parents:
                     parent = messages.get(mid) or {}
-                    if not held(parent):
+                    # A completion must not select a different branch or restart an archived chat.
+                    if not held(parent) and not chat.archived and mid == chat.current_message_id:
                         continue
-                    if mid == chat.current_message_id and parent.get('done'):
+                    if parent.get('done') and (reply_id == mid or mid == chat.current_message_id):
                         await resume_settings(session, chat, mid, save=run)
                     if not (parent.get('meta') or {}).get('queue_paused'):
                         parent['meta'] = {**(parent.get('meta') or {}), 'queue_paused': True}
@@ -423,7 +448,8 @@ async def process_pending_internal_messages(
                 pending = [
                     m for m in pending
                     if not pending_user_turn(m) or (
-                        (parent := messages.get(m.get('parentId')) or {}).get('done') is True
+                        not chat.archived and m.get('parentId') == chat.current_message_id
+                        and (parent := messages.get(m.get('parentId')) or {}).get('done') is True
                         and not held(parent)
                     )
                 ]
@@ -444,6 +470,16 @@ async def process_pending_internal_messages(
                 if settings:
                     context = {**(run.get('chat_context') or {}), **settings.pop('chat_context', {})}
                     run = {**run, **settings, 'chat_context': context}
+            if enhanced and kind == 'queued' and first_meta.get('queue_settings'):
+                selected = await resume_settings(session, chat, first['id'], item=True)
+                if not selected:
+                    # Never substitute another turn's prompt or tools after key rotation.
+                    parent = messages[parent_id]
+                    parent['meta'] = {**parent_meta, 'queue_paused': True}
+                    await ChatMessages.upsert_message(parent_id, parent_chat_id, user_id, parent, db=session)
+                    paused.append(parent_id)
+                    return
+                run = {**run, 'machine_id': None, 'tool_ids': [], 'skill_ids': [], 'filter_ids': [], **selected}
             if kind == 'timer' and first_meta.get('timer_id'):
                 timer = await Chats.get_chat_by_id(first_meta['timer_id'])
                 timer_run = ((timer.meta or {}).get('run') if timer else None) or {}
@@ -536,6 +572,8 @@ async def process_pending_internal_messages(
 
             assistant_message_id = str(uuid4())
             message_list = get_message_list(messages, parent_id)
+            if enhanced:
+                message_list = replayable_turns(message_list)
             user_message = {
                 'id': user_message_id,
                 'parentId': parent_id,
@@ -656,6 +694,7 @@ async def process_pending_internal_messages(
         try:
             request = await _build_request(source_request, user.id, internal=False)
             request.state.chat_context = chat_context
+            request.state.strict_queue_model = enhanced and kind == 'queued'
             await source_request.app.state.CHAT_COMPLETION_HANDLER(request, form_data, user=user)
         except Exception:
             if enhanced and kind == 'queued':

@@ -31,7 +31,7 @@ Run after those checks, in the existing environment. The version guard intention
 
 Restart with the original service command. Hard-refresh the UI on each client. Check login, old chats, files, models and settings before resuming normal use. If you see the first-run setup page, stop immediately and check paths and environment; do not create another admin.
 
-## Upgrading to Fork Settings (0.14.3+queue.6)
+## Upgrading to Fork Settings (0.14.3+queue.10)
 
 The 0.13.5 commands above are for the older queue-only release. For the new features, use the backup and shutdown steps above. Test on a **copy** before crossing upstream versions: 0.14.3 can migrate your database. Use Python supported by the target version and allow dependency upgrades.
 
@@ -39,8 +39,8 @@ The 0.13.5 commands above are for the older queue-only release. For the new feat
 (
   set -euo pipefail
   cd "$(mktemp -d)"
-  base=https://github.com/Jefferderp/open-webui/releases/download/v0.14.3-queue.6
-  wheel=open_webui-0.14.3+queue.6-py3-none-any.whl
+  base=https://github.com/Jefferderp/open-webui/releases/download/v0.14.3-queue.10
+  wheel=open_webui-0.14.3+queue.10-py3-none-any.whl
   curl -fLsS --retry 3 "$base/SHA256SUMS" -o SHA256SUMS
   curl -fLsS --retry 3 "$base/${wheel/+/%2B}" -o "$wheel"
   sha256sum --check SHA256SUMS
@@ -57,6 +57,25 @@ If a stream ends without a successful finish, the enhanced queue holds the next
 instruction for review. A provider returning only `[DONE]` is not proof of success.
 Check whether the previous action actually ran before choosing **Resume queue**.
 Resume sends the next waiting turn, not a retry of the interrupted one.
+
+**Stop** now holds pending work in enhanced queues. **Stop and pause** explicitly
+pauses before requesting cancellation, even if the queue is empty. Neither guarantees
+that a remote tool has terminated or rolls back changes. Inspect the target system
+before resuming. Cancelled and failed turns stay visible in the saved transcript but
+are omitted as pairs from the enhanced queue's replay of saved history. This does not
+erase provider memory. Use Regenerate only if you mean to retry the original request.
+
+Each new queued item records the selected model and supported generation options.
+The model label is the selection, not a guarantee about a router's downstream choice.
+Keep the same `WEBUI_SECRET_KEY` across restarts. If a saved selection cannot be
+read, copy the pending text, remove the item and queue it again with the intended model.
+Archive holds queued work; duplicating a chat copies the transcript, not pending work.
+
+For expired sessions, sign back in to the **same account in the same tab** and reopen
+the chat. If a recovery copy differs, compare it with the server version before choosing.
+Local recovery is text-only. Choosing local replaces the remote draft, including its
+attachments. Browser storage is not a secure vault; use separate browser profiles on
+shared machines. Copy important unsent text before closing the tab or clearing site data.
 
 After a restart the single-worker `open-webui serve` launcher can pause stranded
 fork queues on local SQLite. Only run one instance per database. Distributed

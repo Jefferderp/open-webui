@@ -1,6 +1,6 @@
 <script lang="ts">
 	import { getAccessToken, clearAccessToken } from '$lib/stores/session';
-	import { draftKey, draftSync } from './drafts';
+	import { draftKey, draftStorage, draftSync, scopedInputKey } from './drafts';
 	import { getMachines } from '$lib/apis/machines';
 	import { resolveToolApprovalMode } from '$lib/utils/toolPermissions';
 	import type { AppLayoutContext, MachineContext } from '$lib/types';
@@ -106,6 +106,7 @@
 	} from '$lib/utils';
 	import { announce } from '$lib/utils/announce';
 	import { AudioQueue } from '$lib/utils/audio';
+	import { queueModelLabel, type QueueSelection } from './queueModels';
 	import { mergeLiveReply, reconcileQueueRefresh, serverQueue, updateQueue, type QueueUpdate } from './queueControls';
 	import { RealtimeCall, getBridgeTurnState, type BridgeSubmission } from '$lib/utils/realtime';
 	import { acquireWakeLock } from '$lib/utils/wakeLock';
@@ -767,6 +768,8 @@
 	let machineContext: MachineContext | null = null;
 	const askFile = async (instruction: string, file: FilesystemFile) => {
 		if (selectedModels.includes('')) throw new Error($i18n.t('Model not selected'));
+		const modelIds = captureQueueModels();
+		const selection = modelIds ? structuredClone(getRequestSelection()) : undefined;
 		const attachments = [structuredClone(file)];
 		if (fullWidthTabs) {
 			tabs?.focusMainChat();
@@ -781,11 +784,11 @@
 				...queues,
 				[$chatId]: [
 					...(queues[$chatId] ?? []),
-					{ id: uuidv4(), prompt: instruction, files: attachments }
+					{ id: uuidv4(), prompt: instruction, files: attachments, modelIds, selection }
 				]
 			}));
 		} else {
-			await submitPrompt(instruction, attachments);
+			await submitPrompt(instruction, attachments, null, modelIds);
 		}
 	};
 
@@ -1114,7 +1117,7 @@
 	};
 
 	const restoreChatInput = async (storageChatInput: string | null) => {
-		if (!storageChatInput || $temporaryChat || useServerInput()) {
+		if (!draftOwner || draftOwner !== $user?.id || !storageChatInput || $temporaryChat || useServerInput()) {
 			return false;
 		}
 
@@ -1764,7 +1767,7 @@
 		if (target && history.messages[target] && key !== revealedSearchMessage) {
 			revealedSearchMessage = key;
 			autoScroll = false;
-			history.currentId = getDeepestChildId(history, target);
+			history.currentId = getDeepestChildId(history, target, $settings?.fork?.enhancedQueue !== false);
 			tick().then(() => messagesRef?.scrollToMessage(target));
 		} else if (!target) revealedSearchMessage = '';
 	}
@@ -1773,7 +1776,7 @@
 		const _chatId = JSON.parse(JSON.stringify($chatId));
 		let _messageId = JSON.parse(JSON.stringify(message.id));
 
-		history.currentId = getDeepestChildId(history, _messageId);
+		history.currentId = getDeepestChildId(history, _messageId, $settings?.fork?.enhancedQueue !== false);
 
 		await tick();
 
@@ -4181,6 +4184,12 @@
 	$: enhancedQueue = $settings?.fork?.enhancedQueue !== false;
 	let processingQueueChats = new Set<string>();
 
+	// Snapshot IDs only, before uploads, chat setup or a later picker change.
+	const captureQueueModels = () => {
+		if (!enhancedQueue || $settings?.enableMessageQueue === false) return undefined;
+		return atSelectedModel ? [atSelectedModel.id] : [...selectedModels];
+	};
+
 	// Keep the upstream batch boundary when the fork queue is off.
 	const nextBatch = (queue: any[]) => {
 		const boundary = queue.findIndex((entry) =>
@@ -4217,7 +4226,10 @@
 			}));
 			const result = await submitPrompt(
 				batch.map((m) => m.prompt).join('\n\n'),
-				batch.flatMap((m) => m.files)
+				batch.flatMap((m) => m.files),
+				null,
+				enhancedQueue ? batch[0].modelIds : undefined,
+				enhancedQueue ? batch[0].selection : undefined
 			);
 			if (enhancedQueue && (result?.status === 'rejected' || result?.status === 'deferred')) {
 				throw new Error('Message not submitted. Retry from the queue.');
@@ -4265,9 +4277,17 @@
 		...backendQueue.map((message: any) => ({
 			id: message.id,
 			prompt: message.content,
-			files: message.files ?? []
+			files: message.files ?? [],
+			// Saved rows execute the singular server model. Before acknowledgement
+			// the primary request ID is the first of the captured columns.
+			modelLabel: enhancedQueue
+				? queueModelLabel([message.model ?? (Array.isArray(message.models) ? message.models[0] : null)])
+				: undefined
 		})),
-		...($chatRequestQueues[$chatId] ?? [])
+		...($chatRequestQueues[$chatId] ?? []).map(({ id, prompt, files, error, modelIds }) => ({
+			id, prompt, files, error,
+			modelLabel: enhancedQueue ? queueModelLabel(modelIds) : undefined
+		}))
 	];
 	$: managedQueue = serverQueue({
 		enabled:
@@ -4329,7 +4349,11 @@
 			await stopResponse(false);
 			await tick();
 			if (enhancedQueue && $chatId !== targetChatId) throw new Error('Chat changed before submission.');
-			const result = await submitPrompt(item.prompt, item.files);
+			const result = await submitPrompt(
+				item.prompt, item.files, null,
+				enhancedQueue ? item.modelIds : undefined,
+				enhancedQueue ? item.selection : undefined
+			);
 			if (enhancedQueue && (result?.status === 'rejected' || result?.status === 'deferred')) {
 				throw new Error('Message not submitted. Retry from the queue.');
 			}
@@ -4798,9 +4822,12 @@
 	const submitPrompt = async (
 		inputContent: string,
 		inputFiles: any[],
-		bridgeRequest: { userMessageId: string; modelId: string } | null = null
+		bridgeRequest: { userMessageId: string; modelId: string } | null = null,
+		modelIds?: string[],
+		selection?: QueueSelection
 	) => {
-		if (selectedModels.includes('')) throw new Error($i18n.t('Model not selected'));
+		if ((modelIds ?? selectedModels).includes('')) throw new Error($i18n.t('Model not selected'));
+		if (modelIds?.some((id) => !getModel(id))) throw new Error($i18n.t('Model not found'));
 		if (!bridgeRequest && opensFolderTab()) {
 			if (tabs?.openFeatureTab('chat', false, getEmbeddedDraft(inputContent, inputFiles))) {
 				atSelectedModel = undefined;
@@ -4849,7 +4876,7 @@
 			content: inputContent,
 			files: _files.length > 0 ? _files : undefined,
 			timestamp: Math.floor(Date.now() / 1000), // Unix epoch
-			models: selectedModels,
+			models: modelIds ?? selectedModels,
 			...(queued ? { meta: { status: 'pending' } } : {})
 		};
 
@@ -4895,7 +4922,9 @@
 		}
 
 		return await sendMessage(history, userMessageId, {
-			modelId: bridgeRequest?.modelId ?? null
+			modelId: bridgeRequest?.modelId ?? null,
+			modelIds,
+			selection
 		});
 	};
 
@@ -5434,6 +5463,9 @@
 			return { status: 'deferred' };
 		}
 
+		const modelIds = bridgeRequest ? undefined : captureQueueModels();
+		const selection = modelIds ? structuredClone(getRequestSelection()) : undefined;
+		const mention = atSelectedModel;
 		if (!bridgeRequest) blurMobileInput();
 
 		// Uploads need the chat first. Otherwise the message shows at once and submitPrompt sets
@@ -5472,7 +5504,7 @@
 			}
 			chatRequestQueues.update((q) => ({
 				...q,
-				[$chatId]: [...(q[$chatId] ?? []), { id: uuidv4(), prompt: userPrompt, files }]
+				[$chatId]: [...(q[$chatId] ?? []), { id: uuidv4(), prompt: userPrompt, files, modelIds, selection }]
 			}));
 			void syncedDraft?.clear();
 			messageInput?.setText('');
@@ -5497,7 +5529,7 @@
 				const _files = structuredClone(files);
 				chatRequestQueues.update((q) => ({
 					...q,
-					[$chatId]: [...(q[$chatId] ?? []), { id: uuidv4(), prompt: userPrompt, files: _files }]
+					[$chatId]: [...(q[$chatId] ?? []), { id: uuidv4(), prompt: userPrompt, files: _files, modelIds, selection }]
 				}));
 				// Clear input
 				void syncedDraft?.clear();
@@ -5513,6 +5545,10 @@
 		}
 
 		// Clear input and submit
+		if (modelIds && mention && atSelectedModel === mention) {
+			selectedModels = [...modelIds];
+			atSelectedModel = undefined;
+		}
 		void syncedDraft?.clear();
 		messageInput?.setText('');
 		prompt = '';
@@ -5521,7 +5557,7 @@
 		messageInput?.setText('');
 
 		return (
-			(await submitPrompt(userPrompt, _files, bridgeRequest)) ?? {
+			(await submitPrompt(userPrompt, _files, bridgeRequest, modelIds)) ?? {
 				status: 'rejected'
 			}
 		);
@@ -5538,12 +5574,16 @@
 		{
 			messages = null,
 			modelId = null,
+			modelIds,
+			selection,
 			modelIdx = null,
 			regenerationPrompt = null,
 			regenerationMessageId = null
 		}: {
 			messages?: any[] | null;
 			modelId?: string | null;
+			modelIds?: string[];
+			selection?: QueueSelection;
 			modelIdx?: number | null;
 			regenerationPrompt?: string | null;
 			regenerationMessageId?: string | null;
@@ -5574,11 +5614,11 @@
 		let _chatId = JSON.parse(JSON.stringify($chatId));
 
 		const responseMessageIds: Record<PropertyKey, string> = {};
-		if (!modelId && atSelectedModel) {
+		if (!modelId && !modelIds && atSelectedModel) {
 			selectedModels = [atSelectedModel.id];
 			atSelectedModel = undefined;
 		}
-		const selectedModelIds = modelId ? [modelId] : selectedModels;
+		const selectedModelIds = modelId ? [modelId] : (modelIds ?? selectedModels);
 		if (!modelId && history.messages[parentId]) {
 			history.messages[parentId].models = [...selectedModelIds];
 		}
@@ -5649,8 +5689,8 @@
 				if (
 					hasImages &&
 					!(model.info?.meta?.capabilities?.vision ?? true) &&
-					!imageGenerationEnabled &&
-					!videoGenerationEnabled
+					!(selection ? selection.features.image_generation : imageGenerationEnabled) &&
+					!(selection ? selection.features.video_generation : videoGenerationEnabled)
 				) {
 					toast.error(
 						$i18n.t('Model {{modelName}} is not vision capable', {
@@ -5686,6 +5726,7 @@
 					{
 						// Send message_ids even for single-column regenerations to preserve modelIdx on reload.
 						messageIdsList: messageIdsList.length > 0 ? messageIdsList : undefined,
+						selection,
 						regenerationPrompt,
 						regenerationMessageId
 					}
@@ -5705,38 +5746,38 @@
 		};
 	};
 
-	const getFeatures = () => {
-		let features = {};
+	// A pinned choice is not authorization. Recheck live feature gates at dispatch.
+	const getFeatures = (saved?: QueueSelection['features']) => {
+		let features: QueueSelection['features'] = {};
 
 		if ($config?.features)
 			features = {
-				voice: ($voiceCall && callMode === 'current') || !!bridge?.connected,
+				voice: saved ? !!saved.voice : ($voiceCall && callMode === 'current') || !!bridge?.connected,
 				// A picked image model rides on the flag; plain true leaves the choice to the server.
 				image_generation:
 					$config?.features?.enable_image_generation &&
-					($user?.role === 'admin' || $user?.permissions?.features?.image_generation) &&
-					imageGenerationEnabled
-						? selectedImageModelId
-							? { model: selectedImageModelId }
-							: true
+					($user?.role === 'admin' || $user?.permissions?.features?.image_generation)
+						? saved ? saved.image_generation ?? false
+							: imageGenerationEnabled && (selectedImageModelId ? { model: selectedImageModelId } : true)
 						: false,
 				video_generation:
 					$config?.features?.enable_video_generation &&
-					($user?.role === 'admin' || $user?.permissions?.features?.video_generation) &&
-					videoGenerationEnabled
-						? selectedVideoModelId
-							? { model: selectedVideoModelId }
-							: true
+					($user?.role === 'admin' || $user?.permissions?.features?.video_generation)
+						? saved ? saved.video_generation ?? false
+							: videoGenerationEnabled && (selectedVideoModelId ? { model: selectedVideoModelId } : true)
 						: false,
 				code_interpreter:
 					$config?.features?.enable_code_interpreter &&
 					($user?.role === 'admin' || $user?.permissions?.features?.code_interpreter)
-						? codeInterpreterEnabled
+						? saved ? !!saved.code_interpreter : codeInterpreterEnabled
 						: false,
-				web_search: webSearchActive
+				web_search: saved
+					? Boolean(saved.web_search && $config.features.enable_web_search &&
+						($user?.role === 'admin' || $user?.permissions?.features?.web_search))
+					: webSearchActive
 			};
 
-		if ($settings?.memory ?? $config?.features?.enable_memories ?? false) {
+		if (saved ? saved.memory : $settings?.memory ?? $config?.features?.enable_memories ?? false) {
 			features = { ...features, memory: true };
 		}
 
@@ -5758,6 +5799,26 @@
 		});
 	};
 
+	// Capture the effective request, not the settings store, session, or model metadata.
+	const getRequestSelection = (): QueueSelection => {
+		return {
+			params: {
+				...$settings?.params,
+				...Object.fromEntries(Object.entries(params).filter(([, value]) => value !== null)),
+				model_controls: $settings?.params?.model_controls ?? {},
+				stop: getStopTokens()
+			},
+			stream: params?.stream_response ?? $settings?.params?.stream_response ?? true,
+			system: params?.system || $settings?.system || '',
+			toolIds: [...selectedToolIds],
+			skillIds: [...selectedSkillIds],
+			filterIds: [...selectedFilterIds],
+			features: getFeatures(),
+			machineId: $selectedMachineId,
+			chatVariables
+		};
+	};
+
 	const sendMessageSocket = async (
 		model,
 		_messages,
@@ -5766,11 +5827,13 @@
 		_chatId,
 		{
 			messageIdsList,
+			selection,
 			regenerationPrompt,
 			regenerationMessageId,
 			continueResponse = false
 		}: {
 			messageIdsList?: Array<{ model_id: string; message_id: string }>;
+			selection?: QueueSelection;
 			regenerationPrompt?: string | null;
 			regenerationMessageId?: string | null;
 			continueResponse?: boolean;
@@ -5781,7 +5844,8 @@
 		const filesystemAttachment = userMessage?.files?.find(
 			(file: any) => file.type === 'filesystem'
 		);
-		const requestMachineId = machineIdOf(filesystemAttachment) ?? $selectedMachineId;
+		const requestMachineId =
+			machineIdOf(filesystemAttachment) ?? (selection ? selection.machineId : $selectedMachineId);
 		const requestMachineCwd =
 			machineContext && machineContext.machineId === requestMachineId
 				? machineContext.currentDirectory
@@ -5828,16 +5892,13 @@
 			});
 		}
 
-		const stream =
-			model?.info?.params?.stream_response ??
-			params?.stream_response ??
-			$settings?.params?.stream_response ??
-			true;
+		const request = selection ?? getRequestSelection();
+		const stream = model?.info?.params?.stream_response ?? request.stream;
 		// Always include system prompt — backend extracts it and prepends to DB messages.
 		// Only temp chats need conversation messages (persisted chats load from DB).
 		let messages: any[] = [
-			params?.system || $settings.system
-				? { role: 'system', content: `${params?.system || $settings?.system || ''}` }
+			request.system
+				? { role: 'system', content: `${request.system}` }
 				: undefined
 		].filter(Boolean);
 
@@ -5902,11 +5963,11 @@
 				);
 		}
 
-		const toolIds = [...selectedToolIds];
+		const { toolIds, filterIds } = request;
 
 		// The backend applies the skill loading setting to menu-selected skills.
 		// Keep mentions in the message so the backend can resolve them.
-		const skillIds = [...selectedSkillIds];
+		const skillIds = request.skillIds;
 
 		// Only send machine_id if the model has the machine capability enabled
 		const machineEnabled =
@@ -5919,12 +5980,7 @@
 				stream: stream,
 				model: model.id,
 				...(messages.length > 0 ? { messages } : {}),
-				params: {
-					...$settings?.params,
-					...Object.fromEntries(Object.entries(params).filter(([, value]) => value !== null)),
-					model_controls: $settings?.params?.model_controls ?? {},
-					stop: getStopTokens()
-				},
+				params: request.params,
 
 				files: embedded
 					? [...(files ?? []), ...noteFiles]
@@ -5933,8 +5989,8 @@
 						: undefined,
 
 				filter_ids:
-					$config?.features?.enable_functions && selectedFilterIds.length > 0
-						? selectedFilterIds
+					$config?.features?.enable_functions && filterIds.length > 0
+						? filterIds
 						: undefined,
 				tool_ids: toolIds.filter((id) =>
 					id.startsWith('server:')
@@ -5944,7 +6000,7 @@
 				skill_ids: skillIds.length > 0 ? skillIds : undefined,
 				machine_id: machineEnabled && requestMachineId ? requestMachineId : null,
 				machine_cwd: !_chatId ? requestMachineCwd : undefined,
-				features: getFeatures(),
+				features: selection ? getFeatures(selection.features) : request.features,
 				variables: {
 					...getPromptVariables(
 						$user?.name,
@@ -5952,7 +6008,7 @@
 						$user?.email
 					)
 				},
-				...(useChatVariablesFallback ? { chat_variables: chatVariables } : {}),
+				...(useChatVariablesFallback ? { chat_variables: request.chatVariables } : {}),
 
 				session_id: sessionId,
 				chat_id: _chatId || undefined,
@@ -6566,11 +6622,21 @@
 	});
 
 	let syncedDraft: ReturnType<typeof draftSync> | null = null;
+	let draftReview: { local: string; saved?: string; off?: string; server: string; attachments: number } | null = null;
+	let previousSync = true;
 	let stopDraft: (() => void) | undefined;
-	const openDraft = (key: string | null, owner?: string) => {
+	const openDraft = (key: string | null, enabled: boolean, owner?: string) => {
+		const reenabled = enabled && !previousSync;
+		previousSync = enabled;
 		stopDraft?.();
 		stopDraft = undefined;
-		if (!key || !owner) return null;
+		draftReview = null;
+		if (!key || !owner || get(user)?.id !== owner) return null;
+		const inputKey = key === 'new' ? 'chat-input' : `chat-input-${key}`;
+		// A live toggle may beat the last OFF-mode debounce. Capture it before
+		// opening the server reader; never treat it as a fresh server edit.
+		if (reenabled && saveDraftTimeout) clearTimeout(saveDraftTimeout);
+		const recovery = draftStorage(owner, inputKey, sessionStorage, reenabled ? prompt : undefined);
 		const stillEnabled = () => get(user)?.id === owner && get(settings)?.fork?.serverDrafts !== false;
 		const url = `${WEBUI_API_BASE_URL}/chats/drafts/${encodeURIComponent(key)}?user_id=${encodeURIComponent(owner)}`;
 		const sync = draftSync(
@@ -6597,22 +6663,31 @@
 				const message =
 					error === 409
 						? 'Draft changed elsewhere. Sync paused. Reload to see the saved version.'
-						: 'Could not sync this draft.';
+						: error === 401 || error === 403
+							? 'Draft not saved. Copy your text before signing in again or reloading.'
+							: 'Could not sync this draft.';
 				if (!unsavedText) return toast.warning(message);
-				// The old input may already be gone. Offer an explicit copy, never
-				// insert these edits into the destination chat or persist them locally.
+				// The old input may already be gone. Never insert its edits into the destination.
 				toast.warning(message, {
-					duration: 30000,
+					duration: error === 401 || error === 403 ? Infinity : 30000,
 					action: {
 						label: 'Copy unsaved text',
 						onClick: () => {
-							const text = error === 409 ? sync.recoveryText() : unsavedText;
+							const text = sync.recoveryText() ?? unsavedText;
 							if (stillEnabled() && text) void copyToClipboard(text);
 						}
 					}
 				});
 			},
-			stillEnabled
+			stillEnabled,
+			{
+				...recovery,
+				review: (remote, local, saved, off) => {
+					draftReview = remote
+						? { local, saved, off, server: remote.prompt, attachments: remote.files.length }
+						: null;
+				}
+			}
 		);
 		const connection = $socket;
 		const changed = (event: { key: string; version: number }) => {
@@ -6627,12 +6702,16 @@
 			connection?.off('connect', sync.refresh);
 			window.removeEventListener('focus', sync.refresh);
 			window.removeEventListener('pagehide', sync.flush);
-			sync.close(serverDrafts && $user?.id === owner);
+			const sameOwner = get(user)?.id === owner;
+			sync.close(stillEnabled(), !sameOwner);
+			if (sameOwner && !serverDrafts && !$temporaryChat && !loading) {
+				void saveDraft(getChatInputDraft(), key === 'new' ? null : key, false);
+			}
 		};
 		void sync.refresh();
 		return sync;
 	};
-	$: syncedDraft = openDraft(serverKey, draftOwner);
+	$: syncedDraft = openDraft(serverKey, serverDrafts, draftOwner);
 	$: syncedDraft?.change(prompt, files);
 	onDestroy(() => stopDraft?.());
 
@@ -6641,10 +6720,10 @@
 	// chatIdProp is empty for chats started from the home page (URL set via replaceState)
 	const getDraftChatId = () => chatIdProp || $chatId || embeddedDraftKey || null;
 	const getChatInputKey = (chatId: string | null = null) => {
-		if (chatId) return `chat-input-${chatId}`;
+		if (chatId) return scopedInputKey(draftOwner, `chat-input-${chatId}`);
 		// Use the displayed pane: selectedFolder may already point to the destination.
 		const folderId = !embedded && mainChatHref.match(/^\/folders\/([^/?#]+)/)?.[1];
-		return folderId ? `chat-input-folder-${folderId}` : 'chat-input';
+		return scopedInputKey(draftOwner, folderId ? `chat-input-folder-${folderId}` : 'chat-input');
 	};
 
 	const getEmbeddedDraft = (text?: string, inputFiles: any[] = []) =>
@@ -6693,14 +6772,18 @@
 	});
 
 	const saveDraft = async (draft: any, chatId: string | null = null, debounce = true) => {
-		if (useServerInput()) return;
+		if (!draftOwner || draftOwner !== get(user)?.id || useServerInput()) return;
 		if (saveDraftTimeout) {
 			clearTimeout(saveDraftTimeout);
 		}
 
 		if (draft.prompt !== null && draft.prompt.length < MAX_DRAFT_LENGTH) {
 			const key = getChatInputKey(chatId);
-			const write = () => sessionStorage.setItem(key, JSON.stringify(draft));
+			const write = () => {
+				if (get(user)?.id === draftOwner && !useServerInput()) {
+					sessionStorage.setItem(key, JSON.stringify(draft));
+				}
+			};
 			if (debounce) {
 				saveDraftTimeout = setTimeout(write, 500);
 			} else {
@@ -6972,6 +7055,34 @@
 {/snippet}
 
 <audio bind:this={audioElement} style="display: none;"></audio>
+
+{#if draftReview && serverKey && draftOwner === $user?.id && serverDrafts && tabActive}
+	<Modal ariaLabel="Recover unsaved draft" onRequestClose={() => {}}>
+		<div class="p-5 space-y-3 text-sm" data-draft-review>
+			<h2 class="font-semibold text-base">Recover unsaved draft</h2>
+			<p>Sync is paused. Choose which draft to keep for this chat. Only local text can be recovered.</p>
+			<h3 class="font-medium">Local text</h3>
+			<div class="max-h-32 overflow-auto whitespace-pre-wrap break-words">{draftReview.local || '(empty)'}</div>
+			{#if draftReview.saved !== undefined}
+				<h3 class="font-medium">Previously saved browser text</h3>
+				<div class="max-h-32 overflow-auto whitespace-pre-wrap break-words">{draftReview.saved}</div>
+				<button class="underline" on:click={() => syncedDraft?.resolve('saved')}>Replace server draft with previously saved text</button>
+			{/if}
+			{#if draftReview.off !== undefined}
+				<h3 class="font-medium">Text saved while sync was off</h3>
+				<div class="max-h-32 overflow-auto whitespace-pre-wrap break-words">{draftReview.off || '(empty)'}</div>
+				<button class="underline" on:click={() => syncedDraft?.resolve('off')}>Use text saved while sync was off</button>
+			{/if}
+			<h3 class="font-medium">Server draft ({draftReview.attachments} attachments)</h3>
+			<div class="max-h-32 overflow-auto whitespace-pre-wrap break-words">{draftReview.server || '(empty)'}</div>
+			<div class="flex gap-4 flex-wrap">
+				<button class="underline" on:click={() => draftReview && draftOwner === get(user)?.id && copyToClipboard(draftReview.local)}>Copy local text</button>
+				<button class="underline" on:click={() => syncedDraft?.resolve('server')}>Keep server draft</button>
+				<button class="underline" on:click={() => syncedDraft?.resolve('local')}>Replace server draft with local text</button>
+			</div>
+		</div>
+	</Modal>
+{/if}
 
 {#if getChatVariablesForm(selectedModelIds, chatVariables, $models ?? []).conflicts.length > 0}
 	<Modal ariaLabel={$i18n.t('Chat Variables')} bind:show={showChatVariablesModal} size="md">

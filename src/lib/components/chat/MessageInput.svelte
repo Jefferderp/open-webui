@@ -137,6 +137,8 @@
 	import Expand from '../icons/Expand.svelte';
 	import type { ServerQueue, QueueUpdate } from './queueControls';
 	import QueueControls from './MessageInput/QueueControls.svelte';
+	import QueueModelLabel from './MessageInput/QueueModelLabel.svelte';
+	import type { QueueRow } from './queueModels';
 	import { generationControls } from './MessageInput/generationControls';
 	import QueuedMessageItem from './MessageInput/QueuedMessageItem.svelte';
 	import TodoList from './Messages/ResponseMessage/TodoList.svelte';
@@ -334,7 +336,7 @@
 		};
 	}
 
-	export let messageQueue: { id: string; prompt: string; files: any[]; error?: string }[] = [];
+	export let messageQueue: QueueRow[] = [];
 	export let managedQueue: ServerQueue | null = null;
 	export let onQueueUpdate: QueueUpdate = async () => false;
 	export let onQueueSendNow: (id: string) => void = () => {};
@@ -2266,6 +2268,7 @@
 									{/key}
 								{/if}
 								{#each messageQueue.slice(managedQueue?.ids.length ?? 0) as queuedMessage (queuedMessage.id)}
+									<QueueModelLabel label={queuedMessage.modelLabel} />
 									<QueuedMessageItem
 										id={queuedMessage.id}
 										content={queuedMessage.prompt}

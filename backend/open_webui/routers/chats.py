@@ -62,7 +62,7 @@ from open_webui.utils.auth import bearer_security, get_admin_user, get_current_u
 from open_webui.utils.chat_fork import build_fork_history
 from open_webui.utils.context_compaction import compact_chat_branch, get_chat_context_usage
 from open_webui.utils.json_codec import JSONCodec
-from open_webui.utils.fork_queue import QueueChange, change_queue
+from open_webui.utils.fork_queue import QueueChange, change_queue, pause_before_delete, transcript_copy
 from open_webui.utils.misc import get_message_list
 from open_webui.utils.models import get_all_models
 from open_webui.utils.tool_permissions import DEFAULT_TOOL_PERMISSIONS_AUTO_PROMPT, get_tool_permissions_auto_config
@@ -2028,6 +2028,14 @@ async def delete_chat_by_id(
             detail=ERROR_MESSAGES.NOT_FOUND,
         )
 
+    owner = user
+    if chat.user_id != user.id:
+        from open_webui.models.users import Users
+
+        owner = await Users.get_user_by_id(chat.user_id, db=db)
+    if fork_enabled(owner, 'enhancedQueue'):
+        await pause_before_delete(id)
+
     # Cancel any in-flight LLM tasks (streaming, title/tags generation) before
     # deleting the chat to prevent orphaned requests.
     await stop_item_runs(request.app.state.redis, id)
@@ -2243,7 +2251,7 @@ async def clone_chat_by_id(
     chat = await Chats.get_chat_by_id_and_user_id(id, user.id, db=db)
     if chat:
         updated_chat = {
-            **chat.chat,
+            **(transcript_copy(chat.chat) if fork_enabled(user, 'enhancedQueue') else chat.chat),
             'originalChatId': chat.id,
             'branchPointMessageId': chat.chat['history']['currentId'],
             'title': form_data.title if form_data.title else f'Clone of {chat.title}',
@@ -2332,6 +2340,8 @@ async def clone_shared_chat_by_id(
         'branchPointMessageId': chat.chat['history']['currentId'],
         'title': f'Clone of {chat.title}',
     }
+    if fork_enabled(user, 'enhancedQueue'):
+        updated_chat = transcript_copy(updated_chat)
     messages = list((updated_chat.get('history', {}).get('messages') or {}).values())
     messages.extend(updated_chat.get('messages') or [])
     for message in messages:

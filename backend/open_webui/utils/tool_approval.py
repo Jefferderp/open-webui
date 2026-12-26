@@ -1,3 +1,4 @@
+import time
 from typing import Any, Literal
 from uuid import uuid4
 
@@ -41,18 +42,35 @@ def tool_continuation():
     }
 
 
-async def complete_tool_call(chat_id, message_id, call, result):
+async def complete_tool_call(chat_id, message_id, call, result, *, cancellation=None, run_id=None):
     async with Chats.edit_message_output(chat_id, message_id) as message:
+        if cancellation is not None and (
+            not message or message.get('role') != 'assistant' or message.get('done') is not False
+            or (message.get('meta') or {}).get('run_id') != run_id
+        ):
+            return None
         if not message:
             raise HTTPException(status_code=404, detail=ERROR_MESSAGES.NOT_FOUND)
         output = message.get('output') or []
         saved = next((item for item in pending_tool_calls(output) if item.get('call_id') == call['call_id']), None)
         if saved is None or saved.get('status') != 'in_progress':
+            if cancellation is not None:
+                return None
             raise HTTPException(status_code=409, detail='Tool call is no longer running.')
         saved.update(call)
         output.append(result)
         pending = pending_tool_calls(output)
         if result.get('status') == 'incomplete':
+            # The outer cancellation handler skips done replies. Commit Stop and
+            # the interrupted result together, before the queue can advance.
+            if cancellation:
+                meta = {**(message.get('meta') or {}), **cancellation}
+                meta.setdefault('response_ended_at', time.time())
+                message['meta'] = meta
+                if cancellation.get('queue_cancelled'):
+                    for other in pending:
+                        other['status'] = 'rejected'
+                        other.pop('approved', None)
             message['done'] = True
         elif not pending:
             # Only the transaction completing the last call may start the model again.

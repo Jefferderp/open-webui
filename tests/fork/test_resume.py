@@ -17,6 +17,50 @@ class ResumeTest(unittest.IsolatedAsyncioTestCase):
         async with base.get_async_db() as db:
             return list(await db.scalars(select(ChatViewState.state).where(ChatViewState.chat_id == self.chat)))
 
+    async def test_queued_request_keeps_explicit_workspace_skills(self):
+        import open_webui.main as main
+
+        self.request.headers, self.request.client = {}, None
+        self.request.app.state.MODELS = {'test': {'id': 'test', 'owned_by': 'openai'}}
+        for name in ('get_model_info', 'check_model_access'):
+            self.enterContext(base.patch.object(main, name, base.AsyncMock(return_value=None)))
+        result = await main.chat_completion(self.request, {
+            'chat_id': self.chat, 'parent_id': 'r', 'queue': True, 'model': 'test',
+            'user_message': {'id': 'a', 'parentId': 'r', 'content': 'next'},
+            'skill_ids': ['selected-skill'], 'machine_id': 'chosen-machine',
+        }, self.user)
+        self.assertTrue(result['queued'])
+        rows = await base.ChatMessages.get_messages_map_by_chat_id(self.chat)
+        self.assertNotIn('selected-skill', repr((rows, await self.states())))
+        await base.QueueTest.finish(self)
+        self.handler.assert_awaited_once()
+        self.assertEqual(self.handler.await_args.args[1]['skill_ids'], ['selected-skill'])
+        self.assertEqual(self.handler.await_args.args[1].get('machine_id'), 'chosen-machine')
+
+    async def test_queued_model_options_are_scoped_and_private(self):
+        submission = {'model_id': 'chosen', 'chat_context': {'params': {
+            'temperature': 0, 'model_controls': {'chosen': {'effort': 'high'}, 'other': {'tier': 'secret'}},
+        }}}
+        await base.queue.queue_user_message(self.request, self.chat, self.user, {
+            'id': 'a', 'parentId': 'r', 'content': 'next',
+        }, 'r', submission=submission)
+        await base.QueueTest.finish(self)
+        self.handler.assert_awaited_once()
+        form = self.handler.await_args.args[1]
+        self.assertEqual(form['model'], 'chosen')
+        self.assertEqual(form['params'], {'temperature': 0, 'model_controls': {'chosen': {'effort': 'high'}}})
+        self.assertEqual(await self.states(), [])
+
+    async def test_machine_selection_does_not_follow_the_preceding_turn(self):
+        await base.queue.queue_user_message(self.request, self.chat, self.user, {
+            'id': 'a', 'parentId': 'r', 'content': 'inspect',
+        }, 'r', submission={'model_id': 'chosen', 'machine_id': 'selected'})
+        await base.ChatMessages.upsert_message('r', self.chat, self.user.id, {'done': True})
+        await base.queue.process_pending_internal_messages(
+            self.request, self.chat, self.user.id, {'model_id': 'test', 'machine_id': 'previous'}, reply_id='r'
+        )
+        self.assertEqual(self.handler.await_args.args[1].get('machine_id'), 'selected')
+
     async def test_idle_resume_uses_private_run(self):
         await self.enqueue('a')
         await self.manage('pause', ['a'])

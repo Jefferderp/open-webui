@@ -1,0 +1,33 @@
+"""A duplicate is a transcript, not a request to retry unfinished work."""
+import unittest
+
+
+class CopySafety(unittest.TestCase):
+    def test_clone_does_not_replay_interrupted_instruction_or_offer_tool_decision(self):
+        from open_webui.utils.fork_queue import held, replayable_turns, transcript_copy
+
+        completed = [{'id': 'u', 'role': 'user', 'content': 'hello'},
+                     {'id': 'a', 'parentId': 'u', 'role': 'assistant', 'content': 'hi', 'done': True}]
+        original = {'id': 'job', 'role': 'user', 'content': 'old instruction', 'parentId': 'a'}
+        answer = {'id': 'partial', 'parentId': 'job', 'role': 'assistant', 'done': False,
+                  'meta': {'run_id': 'source-run'}, 'childrenIds': ['waiting'],
+                  'output': [{'type': 'function_call', 'status': 'requires_approval', 'call_id': 'tool'}]}
+        pending = {'id': 'waiting', 'parentId': 'partial', 'role': 'user', 'meta': {'status': 'pending'}}
+        rows = {m['id']: m for m in [*completed, original, answer, pending]}
+        copy = transcript_copy({'history': {'messages': rows, 'currentId': 'partial'}})['history']['messages']
+        follow = {'id': 'new', 'role': 'user', 'content': 'new question', 'parentId': 'partial'}
+        self.assertEqual(replayable_turns([*copy.values(), follow]), [*completed, follow])
+        self.assertFalse(held(copy['partial']))
+        self.assertFalse(answer['done'])
+        self.assertEqual(answer['output'][0]['status'], 'requires_approval')
+        self.assertEqual(answer['childrenIds'], ['waiting'])
+
+    def test_legacy_interrupted_pair_never_joins_next_prompt(self):
+        from open_webui.utils.fork_queue import replayable_turns
+
+        original = {'role': 'user', 'id': 'first', 'content': 'old instruction'}
+        reply = {'role': 'assistant', 'id': 'second', 'parentId': 'first', 'done': True,
+                 'meta': {'response_interrupted': True}}
+        follow = {'id': 'new', 'role': 'user', 'content': 'new question', 'parentId': 'second'}
+        self.assertEqual(replayable_turns([original, reply, follow]), [follow])
+        self.assertEqual(replayable_turns([original]), [original])  # intentional regeneration

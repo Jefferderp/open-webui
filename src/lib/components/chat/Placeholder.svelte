@@ -95,7 +95,7 @@
 	export let onTemporaryChange: ((value: boolean) => void) | null = null;
 	export let onChange = (e) => {};
 	export let onWebSearchToggle: Function = () => {};
-	export let messageQueue: { id: string; prompt: string; files: any[] }[] = [];
+	export let messageQueue: import('./queueModels').QueueRow[] = [];
 	export let managedQueue: ServerQueue | null = null;
 	export let onQueueUpdate: QueueUpdate = async () => false;
 	export let onQueueSendNow: (id: string) => void = () => {};
