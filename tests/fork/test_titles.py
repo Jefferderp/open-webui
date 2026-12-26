@@ -110,6 +110,17 @@ class TitleTest(unittest.IsolatedAsyncioTestCase):
         gc.collect()
         self.assertIsNone(refs[0](), 'Completed title task still retained')
 
+    async def test_both_features_off_restore_upstream_pending_handler(self):
+        self.request.state.internal = True
+        self.user.settings = NS(ui={'fork': {'twoStageTitles': False, 'enhancedQueue': False}})
+        with (
+            patch.object(middleware.ChatMessages, 'has_queued_message', AsyncMock(return_value=True)),
+            patch('open_webui.utils.subagents.process_pending_internal_messages', AsyncMock()) as drain,
+        ):
+            await self.start()
+            await asyncio.wait_for(self.initial_done.wait(), 3)
+            drain.assert_awaited_once()
+
     async def test_initial_title_must_not_drain_next_turn(self):
         self.request.state.internal = True  # Exclude process_chat's separate idle-run cleanup.
         with (

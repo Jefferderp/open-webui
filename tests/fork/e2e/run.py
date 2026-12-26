@@ -23,7 +23,7 @@ WEB = f'http://{HOST}:19041'
 PROVIDER = f'http://{HOST}:19042'
 MODEL = 'queue-fixture'
 state = {'runs': [], 'titles': [], 'finished': [], 'errors': []}
-gates = {key: threading.Event() for key in ('hold-first', 'hold-stop', 'hold-off', 'hold-eof')}
+gates = {key: threading.Event() for key in ('hold-first', 'hold-stop', 'hold-off', 'hold-eof', 'hold-mobile')}
 
 
 class Provider(BaseHTTPRequestHandler):

@@ -4168,7 +4168,9 @@ async def background_tasks_handler(ctx):
 
     # Messages the user sent while this reply ran are answered now; follow-ups for it would go unused.
     if (
-        not ctx.get('initial_title')
+        (not ctx.get('initial_title') or (
+            not fork_enabled(verified_user, 'twoStageTitles') and not fork_enabled(verified_user, 'enhancedQueue')
+        ))
         and is_saved_chat_id(metadata.get('chat_id'))
         and await ChatMessages.has_queued_message(metadata['chat_id'], metadata['message_id'])
     ):

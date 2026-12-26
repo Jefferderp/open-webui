@@ -106,7 +106,7 @@
 	} from '$lib/utils';
 	import { announce } from '$lib/utils/announce';
 	import { AudioQueue } from '$lib/utils/audio';
-	import { mergeLiveReply, serverQueue, updateQueue, type QueueUpdate } from './queueControls';
+	import { mergeLiveReply, reconcileQueueRefresh, serverQueue, updateQueue, type QueueUpdate } from './queueControls';
 	import { RealtimeCall, getBridgeTurnState, type BridgeSubmission } from '$lib/utils/realtime';
 	import { acquireWakeLock } from '$lib/utils/wakeLock';
 	import { routeAvatarAnimation } from '$lib/utils/voice-avatar';
@@ -1942,6 +1942,21 @@
 
 	// Track server-loaded pending metadata before merging in local optimistic messages.
 	const savedQueueMeta = new WeakSet<object>();
+	// An enqueue POST may be acknowledged just before the socket disconnects.
+	// Acknowledgement alone is not an authoritative queue position for editing.
+	const acknowledgedQueueMeta = new WeakSet<object>();
+	const refreshQueueSnapshot = () => {
+		const queue = managedQueue;
+		if (!queue || queue.confirmed) return queue;
+		return {
+			...queue,
+			acknowledged: queue.ids.every((id) => {
+				const meta = history.messages[id]?.meta;
+				return meta && (savedQueueMeta.has(meta) || acknowledgedQueueMeta.has(meta) ||
+					Number.isInteger(meta.queue_position));
+			})
+		};
+	};
 	const mergeChatMessages = (
 		incoming: typeof history,
 		baseline: Record<string, any> | null = null
@@ -2038,11 +2053,17 @@
 		if (!id || $temporaryChat) return Promise.resolve();
 		if (chatRefresh?.id === id) return chatRefresh.promise;
 		const baseline = { ...history.messages };
+		const queueBeforeRefresh = refreshQueueSnapshot();
 		const signal = chatLoadController.signal;
 		const promise = (async () => {
 			try {
 				const fresh = await getChatById(getAccessToken(), id, signal);
 				if ($chatId !== id || joinedChatId !== id || signal.aborted) return;
+				// A disconnected browser can miss every queue reload while the server drains.
+				if (fresh && reconcileQueueRefresh(queueBeforeRefresh, refreshQueueSnapshot(), fresh.chat?.history)) {
+					await loadChat(signal, fresh);
+					return;
+				}
 				// Nothing happened since the chat was shown from the cache: load the server's copy.
 				if (fresh && cachedHistory && !loading && !generating && equal(history, cachedHistory)) {
 					await loadChat(signal, fresh);
@@ -5046,9 +5067,11 @@
 		controlsOpen = false;
 	}
 	$: docked = controlsOpen && dockControls(chatPaneWidth, $mobile);
-	const closeControls = () => {
+	const closeControls = async () => {
 		controlsOpen = false;
-		document.getElementById(`controls-button-${instanceId}`)?.focus({ preventScroll: true });
+		// Let the drawer release its focus trap before returning to the trigger.
+		await tick();
+		if (!controlsOpen) document.getElementById(`controls-button-${instanceId}`)?.focus({ preventScroll: true });
 	};
 	let mainChatStyle = '';
 	let mainChatGroupId = '';
@@ -6007,6 +6030,7 @@
 				(id: string) => !placeholderIds.includes(id)
 			);
 			sentMessage.meta = { ...(sentMessage.meta ?? {}), status: 'pending' };
+			acknowledgedQueueMeta.add(sentMessage.meta);
 			if (placeholderIds.includes(history.currentId)) history.currentId = sentMessage.parentId;
 			history = history;
 			return res;
@@ -6582,7 +6606,8 @@
 					action: {
 						label: 'Copy unsaved text',
 						onClick: () => {
-							if (stillEnabled()) void copyToClipboard(unsavedText);
+							const text = error === 409 ? sync.recoveryText() : unsavedText;
+							if (stillEnabled() && text) void copyToClipboard(text);
 						}
 					}
 				});

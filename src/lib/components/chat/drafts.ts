@@ -42,6 +42,9 @@ export function draftSync(
 	let writing = false;
 	let notified = 0;
 	let closed = false;
+	// A 409 stops writes, but this editor can still be used to finish composing.
+	let conflictText: string | undefined;
+	let detached = false;
 	let timer: ReturnType<typeof setTimeout>;
 
 	function stop() {
@@ -72,6 +75,7 @@ export function draftSync(
 			}
 		} catch (error) {
 			const unsaved = pending?.prompt;
+			if (error === 409) conflictText = unsaved;
 			if (error === 409 || error === 403 || error === 401) stop();
 			if (enabled()) warn(error, error === 401 || error === 403 ? undefined : unsaved);
 		} finally {
@@ -121,7 +125,9 @@ export function draftSync(
 			if (revision > version) return refresh();
 		},
 		flush,
+		recoveryText: () => conflictText,
 		change(prompt: string, files: any[]) {
+			if (!detached && conflictText !== undefined) conflictText = prompt;
 			if (closed) return;
 			const next = snapshot(prompt, files);
 			const blocked = localFiles;
@@ -142,6 +148,7 @@ export function draftSync(
 			return flush();
 		},
 		close(save: boolean) {
+			detached = true;
 			clearTimeout(timer);
 			if (!closed && save) void flush();
 			else pending = null;

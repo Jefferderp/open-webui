@@ -109,6 +109,9 @@ class QueueTest(unittest.IsolatedAsyncioTestCase):
     async def manage(self, action, ids, **kwargs):
         from open_webui.utils.fork_queue import QueueChange, change_queue
 
+        if action == 'resume' and 'expected_done' not in kwargs:
+            reply = (await ChatMessages.get_messages_map_by_chat_id(self.chat))['r']
+            kwargs['expected_done'] = bool(reply.get('done'))
         change = QueueChange(action=action, parent_id='r', ids=ids, **kwargs)
         return await change_queue(self.request, self.chat, change, self.user)
 
@@ -237,6 +240,19 @@ class QueueTest(unittest.IsolatedAsyncioTestCase):
         sent = self.handler.await_args.args[1]['user_message']
         self.assertEqual(sent['content'], 'edited')
         self.assertEqual(sent['files'][0]['id'], 'b')
+
+    async def test_resume_in_flight_cannot_acknowledge_a_later_failure(self):
+        from fastapi import HTTPException
+        await self.enqueue('a')
+        await self.manage('pause', ['a'])
+        await self.finish(error={'content': 'failed'})
+        for stale in ({'expected_done': False}, {'expected_done': None}):
+            with self.assertRaises(HTTPException) as conflict:
+                await self.manage('resume', ['a'], **stale)
+            self.assertEqual(conflict.exception.status_code, 409)
+        self.handler.assert_not_awaited()
+        await self.manage('resume', ['a'], expected_done=True)
+        self.handler.assert_awaited_once()
 
     async def test_error_pauses_until_explicit_resume(self):
         await self.enqueue('a')

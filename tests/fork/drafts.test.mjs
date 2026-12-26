@@ -229,6 +229,20 @@ test('a refresh drops deleted uploads even if the stored draft version did not c
 	assert.equal(a.applied.length, 2);
 });
 
+test('conflict recovery follows typing only in the original composer', async () => {
+	let writes = 0;
+	const sync = draftSync(async () => { writes++; throw 409; }, () => {}, () => {});
+	sync.change('first', []);
+	await sync.flush();
+	sync.change('first and second', []);
+	assert.equal(sync.recoveryText(), 'first and second');
+	sync.close(true);
+	sync.change('another conversation', []);
+	assert.equal(sync.recoveryText(), 'first and second');
+	await sync.flush();
+	assert.equal(writes, 1);
+});
+
 test('a navigation conflict offers the latest unsaved text without overwriting the winner', async () => {
 	const { request } = server();
 	const gate = Promise.withResolvers();

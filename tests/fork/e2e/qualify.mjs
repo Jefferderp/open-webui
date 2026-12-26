@@ -22,11 +22,11 @@ async function until(description, condition) {
 	throw Error('Timed out waiting for ' + description);
 }
 
-async function open(engine, url = base) {
+async function open(engine, url = base, options = {}) {
 	const browser = await engine.launch();
 	browsers.add(browser);
 	console.log(engine.name(), browser.version(), url);
-	const p = await browser.newPage({ viewport: { width: 1400, height: 880 }, serviceWorkers: 'block' });
+	const p = await browser.newPage({ viewport: { width: 1400, height: 880 }, serviceWorkers: 'block', ...options });
 	p.setDefaultTimeout(35000);
 	const welcome = p.getByRole('dialog').getByRole('button', { name: /Okay, Let.s Go!/ });
 	await p.addLocatorHandler(welcome, () => welcome.click());
@@ -187,6 +187,56 @@ async function optionsAndStop(p) {
 	console.log('Protected Escape, explicit Stop and draft preservation passed.');
 }
 
+async function offlineQueue() {
+	const p = await open(chromium, base, {
+		isMobile: true, hasTouch: true, viewport: { width: 390, height: 844 }, deviceScaleFactor: 2
+	});
+	const session = await p.context().newCDPSession(p);
+	const start = (await state()).runs.length;
+	const prompts = ['hold-mobile', 'after-thaw-A', 'after-thaw-B'];
+	for (const prompt of prompts) {
+		await write(p, prompt);
+		await act(p, '/chat/completions', () => p.locator('#send-message-button').tap());
+		if (prompt === 'hold-mobile') {
+			await p.waitForURL('**/c/*');
+			await stop(p).waitFor();
+			await until('provider barrier', async () => (await state()).runs.at(-1) === prompt);
+		} else {
+			await p.locator('form li').filter({ hasText: prompt }).waitFor();
+		}
+	}
+	const saved = p.waitForResponse((r) => r.ok() && r.request().method() !== 'GET' &&
+		new URL(r.url()).pathname.includes('/chats/drafts') && r.request().postData()?.includes('remains unsent'));
+	await write(p, 'remains unsent');
+	await saved;
+	await p.context().setOffline(true);
+	try {
+		await session.send('Page.setWebLifecycleState', { state: 'frozen' });
+		await release('hold-mobile');
+		await until('drain while offline', async () => (await state()).finished.includes('after-thaw-B'));
+		assert.deepEqual((await state()).runs.slice(start), prompts);
+	} finally {
+		await p.context().setOffline(false);
+		await session.send('Page.setWebLifecycleState', { state: 'active' });
+	}
+	for (const prompt of prompts) await see(p, `Fixture reply for ${prompt}`).waitFor();
+	assert.equal(await p.locator('form li').count(), 0);
+	assert.equal(await draft(p), 'remains unsent');
+	await p.reload();
+	await until('preserved draft', async () => (await draft(p)) === 'remains unsent');
+	const trigger = button(p, 'Chat controls');
+	for (const key of ['Escape', 'Enter']) {
+		await trigger.press('Enter');
+		const close = button(p, 'Close chat controls');
+		await close.waitFor();
+		await close.press(key);
+		await close.waitFor({ state: 'hidden' });
+		await until('drawer returns focus', () => trigger.evaluate((el) => document.activeElement === el));
+	}
+	assert.deepEqual((await state()).runs.slice(start), prompts);
+	console.log('Frozen mobile Chromium: offline FIFO, reconnect without reload and draft persistence passed.');
+}
+
 try {
 	await optionsAndStop(await queue());
 	await closeAll();
@@ -203,6 +253,8 @@ try {
 	await see(tab, 'Fixture reply for after-eof').waitFor();
 	assert.deepEqual((await state()).runs.slice(5), ['hold-eof', 'after-eof']);
 	console.log('Truncated stream paused across reload, explicit resume ran once.');
+	await closeAll();
+	await offlineQueue();
 	assert.deepEqual(errors, []);
 } catch (e) {
 	console.error('Browser errors:', errors);

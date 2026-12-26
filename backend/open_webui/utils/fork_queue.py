@@ -27,6 +27,7 @@ class QueueChange(BaseModel):
     ids: list[str]
     revisions: dict[str, str] | None = None
     require_paused: bool = False
+    expected_done: bool | None = None
     order: list[str] | None = None
     message_id: str | None = None
     content: str | None = None
@@ -246,6 +247,10 @@ async def change_queue(request, chat_id, change: QueueChange, user):
                 raise HTTPException(409, 'Queue changed. Refresh before retrying.')
 
         meta = dict(reply.get('meta') or {})
+        # A delayed Resume must not acknowledge a failure or stop that occurred
+        # after the click. Old tabs must refresh before resuming.
+        if action == 'resume' and (not meta.get('queue_paused') or change.expected_done != bool(reply.get('done'))):
+            raise HTTPException(409, 'Turn changed. Review it before resuming.')
         dirty = []
         if action == 'reorder':
             if not change.order or sorted(change.order) != sorted(ids):

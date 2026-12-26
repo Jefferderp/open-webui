@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { mergeLiveReply, serverQueue, updateQueue } from './queueControls';
+import { mergeLiveReply, serverQueue, updateQueue, reconcileQueueRefresh } from './queueControls';
 
 describe('queue reload racing a streamed delta', () => {
 	const live = {
@@ -28,6 +28,42 @@ describe('queue reload racing a streamed delta', () => {
 		const result = mergeLiveReply(paused, { ...live, meta: {} }, ['removed']);
 		expect(result.meta.queue_paused).toBe(true);
 		expect(result.childrenIds).toEqual(['local']);
+	});
+});
+
+describe('disconnected queue reconciliation', () => {
+	const queue = { chatId: 'c', parentId: 'a', confirmed: true, ids: ['p'] };
+	const messages = { a: { done: true }, u: { parentId: 'a' }, b: { parentId: 'u' } };
+	const snapshot = { currentId: 'b', messages };
+	it('follows a consumed queue and reconciles removal under the same parent', () => {
+		expect(reconcileQueueRefresh(queue, queue, snapshot)).toBe(true);
+		expect(reconcileQueueRefresh(queue, queue, { ...snapshot, currentId: 'a' })).toBe(true);
+	});
+	it('reconciles a remote clear during generation and a POST acknowledged before disconnect', () => {
+		const running = { currentId: 'a', messages: { a: { done: false } } };
+		expect(reconcileQueueRefresh(queue, queue, running)).toBe(true);
+		const acknowledged = { ...queue, confirmed: false, acknowledged: true };
+		expect(reconcileQueueRefresh(acknowledged, acknowledged, snapshot)).toBe(true);
+		expect(reconcileQueueRefresh({ ...queue, confirmed: false }, acknowledged, snapshot)).toBe(false);
+	});
+	it('resyncs a missed pause even before the first enqueue', () => {
+		const empty = { ...queue, ids: [], paused: false };
+		const running = { currentId: 'a', messages: { a: { done: false, meta: { queue_paused: true } } } };
+		expect(reconcileQueueRefresh(empty, empty, running)).toBe(true);
+		expect(reconcileQueueRefresh(empty, empty, snapshot)).toBe(false);
+	});
+	it('does not replace a newer local edit or pause with a stale GET', () => {
+		const before = { ...queue, revisions: { p: 'one' }, paused: true };
+		expect(reconcileQueueRefresh(before, { ...before, revisions: { p: 'two' } }, snapshot)).toBe(false);
+		expect(reconcileQueueRefresh(before, { ...before, paused: false }, snapshot)).toBe(false);
+	});
+	it('never follows an unrelated branch, a cycle, or a new local send', () => {
+		expect(reconcileQueueRefresh(queue, queue, { currentId: 'b', messages: { ...messages, b: { parentId: 'b' } } })).toBe(false);
+		expect(reconcileQueueRefresh(queue, queue, { currentId: 'u', messages: { ...messages, u: { parentId: 'other' } } })).toBe(false);
+		expect(reconcileQueueRefresh(queue, { ...queue, confirmed: false }, snapshot)).toBe(false);
+		expect(reconcileQueueRefresh(queue, { ...queue, ids: ['p', 'optimistic'] }, snapshot)).toBe(false);
+		expect(reconcileQueueRefresh(queue, null, snapshot)).toBe(false);
+		expect(reconcileQueueRefresh(null, queue, snapshot)).toBe(false);
 	});
 });
 
@@ -85,6 +121,7 @@ describe('queue actions', () => {
 				parent_id: 'reply',
 				ids: ['b', 'a', 'c'],
 				...change,
+				...(change.action === 'resume' ? { expected_done: !queue.running } : {}),
 				...(['clear', 'resume'].includes(change.action) ? { revisions: {} } : {})
 			});
 		}

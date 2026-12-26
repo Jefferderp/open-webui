@@ -29,6 +29,47 @@ export type ServerQueue = {
 	paused: boolean;
 };
 
+type QueueSnapshot = Pick<ServerQueue, 'chatId' | 'parentId' | 'confirmed' | 'ids'> & {
+	acknowledged?: boolean;
+	revisions?: Record<string, string>;
+	paused?: boolean;
+};
+
+// A claimed pending row is replaced with a new user ID. A union of the two
+// histories would retain the placeholder and misidentify the claim as an edit.
+export function reconcileQueueRefresh(
+	before: QueueSnapshot | null,
+	current: QueueSnapshot | null,
+	fresh: { currentId?: string; messages?: Record<string, { parentId?: string; done?: boolean; meta?: { queue_paused?: boolean } }> }
+) {
+	if (
+		!before || !current ||
+		(!before.confirmed && !before.acknowledged) || (!current.confirmed && !current.acknowledged) ||
+		before.paused !== current.paused ||
+		before.ids.some((id) => before.revisions?.[id] !== current.revisions?.[id]) ||
+		before.chatId !== current.chatId || before.parentId !== current.parentId ||
+		before.ids.length !== current.ids.length || before.ids.some((id, i) => id !== current.ids[i])
+	) return false;
+	const messages = fresh?.messages;
+	const parent = messages?.[before.parentId];
+	if (!messages || !parent) return false;
+	// A remote pause can arrive before the first enqueue. A changed pause or
+	// a removed placeholder cannot be reconciled by a union of child IDs.
+	if (fresh.currentId === before.parentId) {
+		return Boolean(parent.meta?.queue_paused) !== Boolean(before.paused) ||
+			before.ids.some((id) => !messages[id]);
+	}
+	if (!parent.done || !before.ids.length) return false;
+	const seen = new Set<string>();
+	let id = fresh.currentId;
+	while (id && !seen.has(id)) {
+		if (id === before.parentId) return true;
+		seen.add(id);
+		id = messages[id]?.parentId;
+	}
+	return false;
+}
+
 // backendQueue is already ordered and excludes internal messages. A locally staged
 // send has no server position yet: never submit a partial snapshot in its place.
 export function serverQueue({
@@ -119,6 +160,7 @@ export async function updateQueue(
 	const stale = 'The queue changed. Review the latest messages and try again.';
 	const checkText = ['clear', 'resume', 'remove'].includes(change.action);
 	if (
+		(change.action === 'resume' && queue.running !== current.running) ||
 		ids.length !== current.ids.length ||
 		ids.some(
 			(id, i) =>
@@ -151,6 +193,7 @@ export async function updateQueue(
 					parent_id: parentId,
 					ids,
 					revisions: checkText ? queue.revisions : undefined,
+					expected_done: change.action === 'resume' ? !queue.running : undefined,
 					require_paused: change.action === 'edit' && queue.paused ? true : undefined,
 					...operation
 				})
