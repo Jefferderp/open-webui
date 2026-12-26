@@ -229,7 +229,15 @@ async function offlineQueue() {
 		await trigger.press('Enter');
 		const close = button(p, 'Close chat controls');
 		await close.waitFor();
-		await close.press(key);
+		// The mobile trap sets initial focus asynchronously. Wait until the
+		// drawer owns focus before exercising the real keyboard target.
+		const drawer = p.getByRole('dialog', { name: 'Chat controls' });
+		await until('drawer active', () => drawer.evaluate((el) => el.contains(document.activeElement)));
+		const target = key === 'Escape' ? drawer.locator('textarea[aria-label="System Prompt"]') : close;
+		await target.focus();
+		assert.ok(await target.evaluate((el) => el === document.activeElement));
+		console.log('Closing drawer with', key);
+		await p.keyboard.press(key);
 		await close.waitFor({ state: 'hidden' });
 		await until('drawer returns focus', () => trigger.evaluate((el) => document.activeElement === el));
 	}

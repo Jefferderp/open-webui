@@ -88,6 +88,15 @@ function setup(status = 200, paused = false) {
 }
 
 describe('queue actions', () => {
+	it('rejects resume locally when the reviewed turn has since finished', async () => {
+		const { queue, api, post } = setup();
+		const reviewed = { ...queue, paused: true, running: true };
+		api.current = () => ({ ...reviewed, running: false });
+		expect(await updateQueue(reviewed, { action: 'resume' }, api)).toBe(false);
+		expect(post).not.toHaveBeenCalled();
+		expect(api.error).toHaveBeenCalledOnce();
+	});
+
 	it.each([
 		['c', 0, ['c', 'b', 'a']],
 		['a', 0, ['a', 'b', 'c']],
