@@ -111,6 +111,7 @@ from open_webui.utils.filter import (
     process_filter_functions,
 )
 from open_webui.utils.fork_settings import fork_enabled
+from open_webui.utils.fork_queue import incomplete_non_stream, unsuccessful_chunk
 from open_webui.utils.images.connections import get_requested_image_model
 from open_webui.utils.json_codec import JSONCodec
 from open_webui.utils.mcp.apps import MCPAppResult
@@ -4629,6 +4630,10 @@ async def non_streaming_chat_response_handler(response, ctx):
 
     if event_emitter:
         try:
+            if save_to_chat and fork_enabled(user, 'enhancedQueue') and incomplete_non_stream(response_data):
+                # Take only the error path. Mixed success/error must not publish a completion.
+                response_data = {**response_data, 'choices': [], 'error': response_data.get('error') or
+                                 'Provider returned an incomplete response. Check the previous turn before resuming.'}
             choices = response_data.get('choices', [])
             if choices and choices[0].get('finish_reason') == 'error':
                 response_data.setdefault('error', choices[0].get('error') or 'Provider returned an error')
@@ -5425,7 +5430,11 @@ async def streaming_chat_response_handler(response, ctx):
                             },
                         )
 
+                guard_queue = save_to_chat and fork_enabled(user, 'enhancedQueue')
+                damaged_stream = False
+
                 async def stream_body_handler(response, current_form_data):
+                    nonlocal damaged_stream
                     nonlocal usage
                     nonlocal current_usage
                     nonlocal finish_reason
@@ -5623,6 +5632,8 @@ async def streaming_chat_response_handler(response, ctx):
 
                         try:
                             data = JSONCodec.loads(data)
+                            if guard_queue and unsuccessful_chunk(data):
+                                damaged_stream = True
 
                             if filter_functions:
                                 data, _ = await process_filter_functions(
@@ -5803,7 +5814,8 @@ async def streaming_chat_response_handler(response, ctx):
                                                 },
                                             }
                                         )
-                                    if not choices:
+                                    if not choices or (guard_queue and error):
+                                        # Never stream a success delta from a mixed error frame.
                                         continue
 
                                     if choices[0].get('finish_reason') and finish_reason != 'failed':
@@ -6319,6 +6331,8 @@ async def streaming_chat_response_handler(response, ctx):
                         except (asyncio.CancelledError, KeyboardInterrupt):
                             raise
                         except Exception as e:
+                            if guard_queue and line[5:].strip() != '[DONE]':
+                                damaged_stream = True
                             done = 'data: [DONE]' in line
                             if done:
                                 pass
@@ -6363,7 +6377,9 @@ async def streaming_chat_response_handler(response, ctx):
                                     )
                                 reasoning_item['status'] = 'completed'
 
-                    incomplete = finish_reason in {'length', 'content_filter', 'incomplete', 'failed'}
+                    if guard_queue and finish_reason not in ('stop', 'completed', 'tool_calls', 'function_call'):
+                        damaged_stream = True
+                    incomplete = finish_reason in {'length', 'content_filter', 'incomplete', 'failed'} or damaged_stream
                     if (
                         not response_tool_calls
                         and not incomplete
@@ -7173,7 +7189,10 @@ async def streaming_chat_response_handler(response, ctx):
                 title = await Chats.get_chat_title_by_id(metadata['chat_id']) if save_to_chat else ''
                 # usage.incomplete describes missing token accounting, not a stopped reply.
                 track_activity = save_to_chat and fork_enabled(user, 'sidebarActivity')
-                interrupted = finish_reason in {'length', 'content_filter', 'incomplete', 'failed', 'error'}
+                # EOF and [DONE] close a transport, not necessarily a successful turn.
+                # Explicit user Stop takes a separate cancellation path.
+                queue_incomplete = guard_queue and (damaged_stream or finish_reason not in ('stop', 'completed'))
+                interrupted = queue_incomplete or finish_reason in {'length', 'content_filter', 'incomplete', 'failed', 'error'}
                 data = {
                     'done': True,
                     **({'interrupted': interrupted} if track_activity else {}),
@@ -7193,6 +7212,7 @@ async def streaming_chat_response_handler(response, ctx):
                             'meta': {
                                 'response_ended_at': time.time(),
                                 **({'response_interrupted': interrupted} if track_activity else {}),
+                                **({'queue_incomplete': True} if queue_incomplete else {}),
                             },
                             'output': current_output,
                             **({'usage': usage} if usage else {}),

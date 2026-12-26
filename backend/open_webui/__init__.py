@@ -78,6 +78,10 @@ def serve(
     import open_webui.main  # noqa: F401
     from open_webui.env import UVICORN_WORKERS, UVICORN_WS_PER_MESSAGE_DEFLATE
 
+    # Only the single-process pip launcher can attest to local run ownership.
+    # Other ASGI entrypoints may be children of an external process manager.
+    open_webui.main.app.state.local_queue_owner = UVICORN_WORKERS == 1
+
     # On Windows, uvicorn's default loop factory hardcodes ProactorEventLoop,
     # which is incompatible with psycopg v3 async.  Setting loop='none' lets
     # asyncio.run() respect the WindowsSelectorEventLoopPolicy set in db.py.

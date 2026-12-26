@@ -40,6 +40,9 @@ class ActivityTest(unittest.IsolatedAsyncioTestCase):
                 ('e', 'reply', {}),
             ]:
                 await ChatMessages.upsert_message(key, running, 'me', {'role': 'user', 'parentId': parent, 'meta': meta})
+            await ChatMessages.upsert_message('f', running, 'me', {
+                'role': 'assistant', 'parentId': 'reply', 'meta': {'status': 'pending'},
+            })
             with patch.object(db, 'execute', wraps=db.execute) as execute:
                 result = await chats.sidebar_activity(chats.SidebarActivityForm(ids=ids), NS(id='me'), db)
                 execute.assert_awaited_once()
@@ -49,6 +52,13 @@ class ActivityTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(result[stopped]['status'], 'interrupted')
             self.assertEqual(result[complete]['status'], 'completed')
             self.assertNotIn('private', str(result))
+
+            # Check the actual SQL: a (chat_id, role) search visits the whole user history.
+            statement = execute.await_args.args[0].compile(
+                dialect=db.bind.dialect, compile_kwargs={'literal_binds': True}
+            )
+            plan = await (await db.connection()).exec_driver_sql(f'EXPLAIN QUERY PLAN {statement}')
+            self.assertTrue(any('parent_id=?' in row[-1] for row in plan))
 
     async def test_disabled_skips_query(self):
         user = NS(id='me', settings=NS(ui={'fork': {'sidebarActivity': False}}))

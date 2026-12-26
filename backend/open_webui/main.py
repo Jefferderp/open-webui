@@ -495,6 +495,10 @@ async def lifespan(app: FastAPI):
     await install_tool_and_function_dependencies()
 
     app.state.redis = get_redis_client(async_mode=True)
+    from open_webui.utils.fork_queue import recover_local_queues
+
+    if getattr(app.state, 'local_queue_owner', False):
+        await recover_local_queues(app.state.redis)
     from open_webui.socket.apps import connections as app_connections
 
     await app_connections.start(app.state.redis)
@@ -1724,6 +1728,8 @@ async def chat_completion(
                 response_meta = dict(message.get('meta') or {})
                 response_meta.pop('response_ended_at', None)
                 response_meta.pop('response_interrupted', None)
+                response_meta.pop('queue_incomplete', None)
+                response_meta.pop('queue_error_acknowledged', None)
                 if run_id:
                     response_meta['run_id'] = run_id
                 message['meta'] = response_meta

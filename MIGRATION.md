@@ -51,6 +51,18 @@ The 0.13.5 commands above are for the older queue-only release. For the new feat
 
 Restart and hard-refresh every browser. Visit **Settings → Fork Settings**. Check draft storage preferences before composing sensitive messages. To return to stock **0.14.3** from this same base, first clear or copy drafts and drain queues. Stop all workers and back up data, then run `python -m pip install --force-reinstall --no-deps 'open-webui==0.14.3'`. Restore the entire previous snapshot and environment instead when rolling back across upstream versions.
 
+## Recovering a queue
+
+If a stream ends without a successful finish, the enhanced queue holds the next
+instruction for review. A provider returning only `[DONE]` is not proof of success.
+Check whether the previous action actually ran before choosing **Resume queue**.
+Resume sends the next waiting turn, not a retry of the interrupted one.
+
+After a restart the single-worker `open-webui serve` launcher can pause stranded
+fork queues on local SQLite. Only run one instance per database. Distributed
+workers, external ASGI launchers, Redis and shared databases cannot infer
+ownership at startup and skip this recovery. Pending tool approvals remain pending.
+
 ## Verify the queue
 
 Enable message queuing in settings. In a saved chat you own, start a long reply. Press Escape in the composer; the reply should continue. Queue `first` and `second` separately, then open the same account and chat in another browser and close the first. Expect separate replies in order, including after closing and reopening both windows. The explicit Stop button still stops generation. Pending messages are stored with chat history; treat them as chat data for privacy and backups. Temporary chats and pre-save drafts are not durable. Finish uploads before queuing. Machine attachments still require the machine to be available. This is not a restart recovery worker for interrupted inference.

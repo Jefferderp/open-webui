@@ -554,11 +554,8 @@ def convert_output_to_messages(
         if not pending_tool_outputs:
             return
 
-        pending_tool_outputs = [
-            result
-            for result in pending_tool_outputs
-            if any(call['id'] == result.get('call_id') for call in pending_tool_calls)
-        ]
+        call_ids = {call['id'] for call in pending_tool_calls}
+        pending_tool_outputs = [result for result in pending_tool_outputs if result.get('call_id') in call_ids]
         flush_pending()
         for output_item in pending_tool_outputs:
             output_parts = output_item.get('output', [])

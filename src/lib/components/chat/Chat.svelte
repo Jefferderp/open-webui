@@ -3936,7 +3936,8 @@
 					if (initialHistory.messages[messageId] !== message && !loadedNewer) {
 						const loaded = loadedMessages[messageId];
 						chatContent.history.messages[messageId] =
-							enhancedQueue && loaded?.role === 'assistant' && loaded.done === false
+							enhancedQueue && loaded?.role === 'assistant' &&
+								(loaded.done === false || typeof loaded.meta?.queue_paused === 'boolean')
 								? mergeLiveReply(loaded, message, initialHistory.messages[messageId]?.childrenIds)
 								: { ...loaded, ...message };
 					}

@@ -19,6 +19,57 @@ from open_webui.socket.main import sio
 
 
 class QueueTest(unittest.IsolatedAsyncioTestCase):
+    def test_unsafe_stream_events_survive_synthetic_stop(self):
+        from open_webui.utils.fork_queue import unsuccessful_chunk
+        for reason in ('length', 'content_filter', 'error', 'cancelled', 'invalid'):
+            self.assertTrue(unsuccessful_chunk({'choices': [{'finish_reason': reason}]}))
+        for reason in (None, 'stop', 'tool_calls', 'function_call'):
+            self.assertFalse(unsuccessful_chunk({'choices': [{'finish_reason': reason}]}))
+        self.assertTrue(unsuccessful_chunk({'type': 'response.cancelled'}))
+        self.assertTrue(unsuccessful_chunk({'type': 'response.completed', 'response': {'status': 'incomplete'}}))
+        self.assertFalse(unsuccessful_chunk({'type': 'response.completed', 'response': {'status': 'completed'}}))
+
+        self.assertTrue(unsuccessful_chunk({'type': 'response.completed'}))
+
+    def test_non_stream_choice_error_and_empty_finish(self):
+        from open_webui.utils.fork_queue import incomplete_non_stream
+        good = {'finish_reason': 'stop', 'message': {'content': 'ok'}}
+        self.assertFalse(incomplete_non_stream({'choices': [good]}))
+        self.assertTrue(incomplete_non_stream({'choices': [{**good, 'error': 'failed'}]}))
+        self.assertTrue(incomplete_non_stream({'choices': [{'finish_reason': 'content_filter', 'message': {}}]}))
+        self.assertTrue(incomplete_non_stream({'choices': []}))
+
+    async def test_restart_requires_explicit_resume_once(self):
+        from open_webui.utils.fork_queue import recover_local_queues
+        await self.enqueue('first')
+        await self.enqueue('second')
+        await recover_local_queues(object())  # A shared worker may still own the run.
+        with patch('open_webui.env.REDIS_URL', 'redis://unavailable'):
+            await recover_local_queues(None)  # Redis failed to initialize.
+        with patch('open_webui.env.UVICORN_WORKERS', 2):
+            await recover_local_queues(None)
+        self.assertFalse((await ChatMessages.get_messages_map_by_chat_id(self.chat))['r']['done'])
+        await recover_local_queues(None)
+        await recover_local_queues(None)
+        msgs = await ChatMessages.get_messages_map_by_chat_id(self.chat)
+        self.assertTrue(msgs['r']['done'])
+        self.assertTrue(msgs['r']['meta']['queue_paused'])
+        self.assertTrue(msgs['r']['error'])
+        self.assertEqual([msgs[k]['meta']['queue_position'] for k in ('first', 'second')], [1, 2])
+        self.handler.assert_not_awaited()
+
+    async def test_restart_respects_approval_and_opt_out(self):
+        from open_webui.utils.fork_queue import recover_local_queues
+        await self.enqueue('first')
+        self.user.settings = NS(ui={'fork': {'enhancedQueue': False}})
+        await recover_local_queues(None)
+        self.assertFalse((await ChatMessages.get_messages_map_by_chat_id(self.chat))['r']['done'])
+        self.user.settings = None
+        async with Chats.edit_message_output(self.chat, 'r') as reply:
+            reply['output'] = [{'type': 'function_call', 'id': 'tool', 'status': 'pending'}]
+        await recover_local_queues(None)
+        self.assertFalse((await ChatMessages.get_messages_map_by_chat_id(self.chat))['r']['done'])
+
     async def test_response_activity_preserves_reply_metadata(self):
         await Chats.upsert_message_to_chat_by_id_and_message_id(
             self.chat, 'r', {'meta': {'model_name': 'Test model', 'queue_paused': True}}

@@ -16,6 +16,13 @@ describe('queue reload racing a streamed delta', () => {
 		expect(live.meta.queue_paused).toBe(true);
 	});
 
+	it.each([true, false])('keeps server pause=%s when a terminal event races the reload', (paused) => {
+		const terminal = { ...loaded, done: true, meta: { queue_paused: paused } };
+		const result = mergeLiveReply(terminal, { ...live, done: true, meta: { queue_paused: !paused } });
+		expect(result.meta.queue_paused).toBe(paused);
+		expect(result.content).toBe('newer text');
+	});
+
 	it('keeps a remote pause and does not duplicate an acknowledged child', () => {
 		const paused = { ...loaded, childrenIds: ['local'], meta: { queue_paused: true } };
 		const result = mergeLiveReply(paused, { ...live, meta: {} }, ['removed']);

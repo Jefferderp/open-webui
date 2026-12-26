@@ -471,12 +471,13 @@ class ChatTable:
         # Match the composer's current branch. Both probes use existing indexes;
         # don't fetch histories, generated output or prompts for sidebar rows.
         queued = (
-            select(func.count())
+            # Keep role out of WHERE: SQLite otherwise scans all user turns via
+            # (chat_id, role, done) instead of looking up (chat_id, parent_id).
+            select(func.count(case((ChatMessage.role == 'user', 1))))
             .select_from(ChatMessage)
             .where(
                 ChatMessage.chat_id == Chat.id,
                 ChatMessage.parent_id == Chat.current_message_id,
-                ChatMessage.role == 'user',
                 ChatMessage.meta['status'].as_string() == 'pending',
                 ChatMessage.meta['internal'].as_boolean().is_not(True),
             )
@@ -1297,7 +1298,7 @@ class ChatTable:
             existing_meta = existing_meta if isinstance(existing_meta, dict) else {}
             incoming_meta = message.get('meta')
             if isinstance(incoming_meta, dict):
-                if set(incoming_meta) <= {'voice', 'run_id', 'response_started_at', 'response_ended_at', 'response_interrupted'}:
+                if set(incoming_meta) <= {'voice', 'run_id', 'response_started_at', 'response_ended_at', 'response_interrupted', 'queue_incomplete'}:
                     message = {**message, 'meta': {**existing_meta, **incoming_meta}}
                 else:
                     message = {

@@ -117,10 +117,88 @@ def pending_user_turn(message: dict) -> bool:
     )
 
 
+def unsuccessful_chunk(data: dict) -> bool:
+    """A later stop (including a Pipe's synthetic stop) cannot undo an earlier failure."""
+    if not isinstance(data, dict) or data.get('error'):
+        return True
+    event = data.get('type')
+    if event in ('response.failed', 'response.cancelled', 'response.canceled', 'response.incomplete', 'error'):
+        return True
+    if event == 'response.completed':
+        response = data.get('response') or {}
+        return not isinstance(response, dict) or bool(response.get('error') or response.get('status') != 'completed')
+    choices = data.get('choices') or []
+    if not choices:
+        return False
+    choice = choices[0]
+    return bool(choice.get('error') or choice.get('finish_reason') not in (
+        None, '', 'stop', 'completed', 'tool_calls', 'function_call'
+    ))
+
+
+def incomplete_non_stream(response: dict) -> bool:
+    """A saved turn needs a terminal choice and a result, even when there is no SSE."""
+    choices = response.get('choices')
+    if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+        return True
+    choice = choices[0]
+    message = choice.get('message')
+    return (
+        unsuccessful_chunk(response) or choice.get('finish_reason') not in ('stop', 'completed')
+        or not isinstance(message, dict) or not (message.get('content') or response.get('output'))
+    )
+
+
+async def recover_local_queues(redis):
+    """At single-server startup there are no surviving local runs. Never replay one.
+
+    Shared databases and distributed workers cannot infer run ownership at boot.
+    Limit recovery to the fork's own pending turns on the selected branch.
+    """
+    from sqlalchemy import select
+    from open_webui.env import REDIS_URL, UVICORN_WORKERS, WEBSOCKET_MANAGER, WEBSOCKET_REDIS_URL
+    from open_webui.internal.db import get_async_db
+    from open_webui.models.chat_messages import ChatMessage
+    from open_webui.models.chats import Chat
+    from open_webui.models.users import Users
+
+    if redis is not None or REDIS_URL or WEBSOCKET_REDIS_URL or WEBSOCKET_MANAGER == 'redis' or UVICORN_WORKERS != 1:
+        return
+    async with get_async_db() as db:
+        if db.bind.dialect.name != 'sqlite':
+            return
+        rows = (await db.execute(
+            select(Chat.id, Chat.current_message_id, Chat.user_id).join(
+                ChatMessage, Chat.id == ChatMessage.chat_id
+            ).where(
+                ChatMessage.role == 'user', ChatMessage.user_id == Chat.user_id,
+                ChatMessage.parent_id == Chat.current_message_id,
+                ChatMessage.meta['status'].as_string() == 'pending',
+                ChatMessage.meta['queue_position'].as_integer() > 0,
+            ).distinct()
+        )).all()
+    for chat_id, parent, owner in rows:
+        user = await Users.get_user_by_id(owner)
+        if not user or not fork_enabled(user, 'enhancedQueue'):
+            continue
+        async with Chats.edit_message_output(chat_id, parent) as reply:
+            if not reply or reply.get('role') != 'assistant' or has_pending_tool_approval(reply.get('output')):
+                continue
+            meta = dict(reply.get('meta') or {})
+            if reply.get('done') is False:
+                reply['done'] = True
+                reply['error'] = {'content': 'Server restarted. Check the previous action before resuming the queue.'}
+                meta['response_ended_at'] = time.time()
+                if fork_enabled(user, 'sidebarActivity'):
+                    meta['response_interrupted'] = True
+            # Covers a crash between saving a completed reply and claiming the next turn.
+            reply['meta'] = {**meta, 'queue_paused': True}
+
+
 def held(reply: dict) -> bool:
     meta = reply.get('meta') or {}
     return bool(meta.get('queue_paused') or has_pending_tool_approval(reply.get('output'))
-                or (reply.get('error') and not meta.get('queue_error_acknowledged')))
+                or ((reply.get('error') or meta.get('queue_incomplete')) and not meta.get('queue_error_acknowledged')))
 
 
 @asynccontextmanager
@@ -203,7 +281,7 @@ async def change_queue(request, chat_id, change: QueueChange, user):
             meta['queue_paused'] = action == 'pause' or has_pending_tool_approval(reply.get('output'))
             if not meta['queue_paused'] and not ids:
                 await resume_settings(db, chat, parent)
-            if action == 'resume' and reply.get('error'):
+            if action == 'resume' and (reply.get('error') or meta.get('queue_incomplete')):
                 meta['queue_error_acknowledged'] = True
             reply['meta'] = meta
             dirty.append(parent)

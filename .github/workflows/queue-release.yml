@@ -102,6 +102,14 @@ jobs:
           python -m pip check
           python -c 'import os, importlib.metadata as m; assert m.version("open-webui") == os.environ["VERSION"]'
           FROM_INIT_PY=True python -m unittest discover -s tests/fork -v
+      - name: Qualify installed wheel with Chromium and Firefox
+        timeout-minutes: 15
+        env:
+          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/queue-browsers
+        run: |
+          npm install --prefix tests/fork/e2e --no-save --package-lock=false --ignore-scripts --no-audit --no-fund playwright-core@1.55.0
+          tests/fork/e2e/node_modules/.bin/playwright-core install --with-deps --only-shell chromium firefox
+          .smoke/bin/python -I tests/fork/e2e/run.py
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: wheel
