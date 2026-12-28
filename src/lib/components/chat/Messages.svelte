@@ -97,7 +97,6 @@
 		messagesLoading = false;
 	};
 
-	$: hasEarlier = messages[0]?.parentId != null && messages[0].parentId !== branchPointMessageId;
 	export const loadEarlierTurns = async () => {
 		if (messagesLoading || !hasEarlier) return false;
 		const first = messages[0].id;
@@ -157,6 +156,8 @@
 	};
 
 	$: handleHistoryChange(history.currentId, history.messages);
+	// buildMessages writes messages indirectly. On cold loads this must run after the history rebuild.
+	$: hasEarlier = messages[0]?.parentId != null && messages[0].parentId !== branchPointMessageId;
 
 	$: if (autoScroll && bottomPadding) {
 		(async () => {

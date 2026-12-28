@@ -117,6 +117,48 @@ async function turnArrows(p) {
 	await style.evaluate((el) => el.remove());
 }
 
+async function reopenedHistory(p) {
+	// A cold load must allow navigation past the initial eight mounted messages.
+	const id = await p.evaluate(async () => {
+		const messages = {};
+		let currentId = null;
+		for (let n = 1; n <= 10; n++) {
+			for (const role of ['user', 'assistant']) {
+				const id = crypto.randomUUID();
+				if (currentId) messages[currentId].childrenIds.push(id);
+				messages[id] = {
+					id, role, parentId: currentId, childrenIds: [], done: true,
+					content: `${role} number ${n}.`, model: 'queue-fixture', models: ['queue-fixture']
+				};
+				currentId = id;
+			}
+		}
+		const chat = { title: 'Long history', models: ['queue-fixture'], history: { messages, currentId } };
+		const res = await fetch('/api/v1/chats/import', {
+			method: 'POST', headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({ chats: [{ chat, current_message_id: currentId }] })
+		});
+		if (!res.ok) throw Error(`History fixture: ${res.status}`);
+		return (await res.json())[0].id;
+	});
+	await p.goto(`${base}/c/${id}`);
+	const up = button(p, 'Previous assistant message');
+	await up.waitFor();
+	await p.addStyleTag({ content: '#messages-container .message-listitem { min-height: 55vh }' });
+	const pane = p.locator('#messages-container');
+	await pane.evaluate((el) => (el.scrollTop = el.scrollHeight));
+	await until('previous turn enabled', () => up.isEnabled());
+	for (let n = 0; n < 10 && (await up.isEnabled()); n++) {
+		await up.click();
+		await p.evaluate(async () => {
+			// Include the two frames used to correct virtual row heights.
+			for (let frame = 0; frame < 3; frame++) await new Promise(requestAnimationFrame);
+		});
+	}
+	assert.ok(await up.isDisabled());
+	assert.equal(await pane.locator('.assistant-turn').count(), 10, 'older replies reachable after cold load');
+}
+
 async function queue() {
 	const a = await open(chromium);
 	await send(a, 'hold-first');
@@ -393,6 +435,8 @@ try {
 	await cancelAndResume(await open(chromium));
 	await closeAll();
 	await safety(await open(chromium), { base, provider, state, release, until, act, button, see, send, startChat });
+	await closeAll();
+	await reopenedHistory(await open(chromium));
 	assert.deepEqual(errors, []);
 } catch (e) {
 	console.error('Browser errors:', errors);
