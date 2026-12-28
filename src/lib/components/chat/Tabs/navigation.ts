@@ -4,15 +4,11 @@ import { mainChatTabId, pageTabKey, removeTab, setMainChatTab, type TabsState } 
 
 export type PageRequest = { href: string; label: string; inSplit?: boolean; replace?: boolean };
 
-// All page links, including callers without a fallback, enter through openPageTab.
-export function navigatePage(
-	request: PageRequest,
-	classic: boolean,
-	open: (request: PageRequest) => void
-) {
-	if (!classic) return open(request);
+// Only return a target when the upstream tab handler should continue.
+export function navigatePage(request: PageRequest, classic: boolean): URL | undefined {
 	const url = new URL(request.href, location.origin);
 	if (url.origin !== location.origin || !pageTabKey(url)) return;
+	if (!classic) return url;
 	const href = url.pathname + url.search + url.hash;
 	if (request.replace) void goto(href, { replaceState: true });
 	else void goto(href);
@@ -33,8 +29,7 @@ export function classicHistory(wasClassic: boolean, onEnter?: () => void) {
 		if (settingsOpen || parseSettingsPath(location.pathname)) return;
 		pending = false;
 		if (location.pathname === new URL(mainHref, location.origin).pathname) return;
-		const url = new URL(location.href);
-		if (pageTabKey(url)) void goto(url.pathname + url.search + url.hash, { replaceState: true });
+		navigatePage({ href: location.href, label: '', replace: true }, classic);
 	};
 }
 

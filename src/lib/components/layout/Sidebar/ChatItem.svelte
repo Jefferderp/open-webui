@@ -35,6 +35,7 @@
 		archiveChatById,
 		cloneChatById,
 		deleteChatById,
+		getAllTags,
 		getChatById,
 		getChatListByTagName,
 		markChatUnreadById,
@@ -52,11 +53,11 @@
 		chatTitle as _chatTitle,
 		mobile,
 		showSidebar,
+		tags,
 		settings,
 		user
 	} from '$lib/stores';
 	import { refreshSidebar, setChatTitle } from '$lib/stores/chatList';
-	import { refreshChatMenus } from '../chatPin';
 	import { updateFolderChatLists } from '$lib/stores/folderStates';
 	import { getCachedChat, pendingChatRequest, requestChat } from '$lib/stores/chatCache';
 	import { closeChatTabs } from '$lib/stores/chatViewStates';
@@ -359,7 +360,10 @@
 			(button) => button.id
 		);
 
-		await refreshChatMenus();
+		await Promise.all([
+			refreshSidebar(getAccessToken()),
+			getAllTags(getAccessToken()).then((value) => tags.set(value))
+		]);
 		await tick();
 		if (!restoreFocus || document.activeElement !== document.body) return;
 

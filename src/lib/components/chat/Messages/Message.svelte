@@ -109,6 +109,7 @@
 		? 'max-w-full'
 		: 'max-w-[58rem]'} mx-auto rounded-lg group message-listitem"
 	class:hidden={shownInReply}
+	class:assistant-turn={!shownInReply && history.messages[messageId]?.role === 'assistant'}
 	class:message-virtualized={!isWebKit && !isFirefox && !wasCurrentTurn}
 >
 	{#if history.messages[messageId]}

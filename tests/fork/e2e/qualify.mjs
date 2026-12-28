@@ -92,6 +92,31 @@ async function cancelAndResume(p) {
 	console.log('Stop held the queue; resume excluded the cancelled turn from model input.');
 }
 
+async function turnArrows(p) {
+	// Give the three fixture answers enough height to require scrolling.
+	const style = await p.addStyleTag({ content: '#messages-container .message-listitem { min-height: 55vh }' });
+	const pane = p.locator('#messages-container');
+	await pane.evaluate((el) => (el.scrollTop = 0));
+	for (const [index, direction] of [[1, 'Next'], [3, 'Next'], [5, 'Next'], [3, 'Previous'], [1, 'Previous']]) {
+		const row = pane.locator('.message-listitem').nth(index);
+		await button(p, `${direction} assistant message`).click();
+		await until(`reply at row ${index} aligned below header`, () => row.evaluate((el) => {
+			const pane = el.closest('#messages-container');
+			const offset = el.getBoundingClientRect().top - pane.getBoundingClientRect().top;
+			return offset >= 0 && offset < 100;
+		}));
+		const up = button(p, 'Previous assistant message');
+		const down = button(p, 'Next assistant message');
+		await until('both arrows visible with correct availability', async () =>
+			(await up.isVisible()) && (await down.isVisible()) &&
+			(await up.isDisabled()) === (index === 1) && (await down.isDisabled()) === (index === 5)
+		);
+		const [a, b] = await Promise.all([up.boundingBox(), down.boundingBox()]);
+		assert.ok(a.x + a.width < b.x && Math.abs(a.y - b.y) < 1, 'arrows side by side');
+	}
+	await style.evaluate((el) => el.remove());
+}
+
 async function queue() {
 	const a = await open(chromium);
 	await send(a, 'hold-first');
@@ -138,6 +163,7 @@ async function queue() {
 	for (const prompt of log.runs) await see(p, `Fixture reply for ${prompt}`).waitFor();
 	await see(p, 'Refined example').waitFor();
 	assert.equal(await draft(p), '');
+	await turnArrows(p);
 	assert.deepEqual((await state()).runs, log.runs);
 	for (const name of ['Pin', 'Unpin']) {
 		await p.locator('#chat-context-menu-button').click();
@@ -155,7 +181,7 @@ async function settings(p, on) {
 	await p.goto(base + '/settings/fork');
 	const switches = p.locator('#tab-fork [role=switch]');
 	await switches.first().waitFor();
-	assert.equal(await switches.count(), 8);
+	assert.equal(await switches.count(), 9);
 	for (const sw of await switches.all()) {
 		assert.equal(await sw.getAttribute('aria-checked'), String(!on));
 		await act(p, '/user/settings/update', () => sw.click());
@@ -163,7 +189,7 @@ async function settings(p, on) {
 	}
 	await p.reload();
 	await switches.first().waitFor();
-	assert.equal(await switches.evaluateAll((list, value) => list.filter((s) => s.ariaChecked === value).length, String(on)), 8);
+	assert.equal(await switches.evaluateAll((list, value) => list.filter((s) => s.ariaChecked === value).length, String(on)), 9);
 }
 
 async function savedReply(p, id) {
@@ -267,7 +293,7 @@ async function optionsAndStop(p) {
 	assert.deepEqual(traffic, []);
 	await settings(p, true);
 	await closeAll();
-	console.log('Eight switches off/on, upstream Escape and no draft/activity requests while off passed.');
+	console.log('Nine switches off/on, upstream Escape and no draft/activity requests while off passed.');
 
 	const fresh = await open(firefox);
 	await send(fresh, 'hold-stop');

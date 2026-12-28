@@ -46,6 +46,13 @@ describe('disconnected queue reconciliation', () => {
 		expect(reconcileQueueRefresh(acknowledged, acknowledged, snapshot)).toBe(true);
 		expect(reconcileQueueRefresh({ ...queue, confirmed: false }, acknowledged, snapshot)).toBe(false);
 	});
+	it('refreshes an edited queue even when count and pause state are unchanged', () => {
+		const before = { ...queue, revision: 3 };
+		const remote = { currentId: 'a', messages: { a: { done: false, meta: { queue_revision: 4 } }, p: { parentId: 'a' } } };
+		expect(reconcileQueueRefresh(before, before, remote)).toBe(true);
+		const merged = mergeLiveReply(remote.messages.a, { meta: { queue_revision: 3 } });
+		expect(merged.meta.queue_revision).toBe(4);
+	});
 	it('resyncs a missed pause even before the first enqueue', () => {
 		const empty = { ...queue, ids: [], paused: false };
 		const running = { currentId: 'a', messages: { a: { done: false, meta: { queue_paused: true } } } };
@@ -53,8 +60,8 @@ describe('disconnected queue reconciliation', () => {
 		expect(reconcileQueueRefresh(empty, empty, snapshot)).toBe(false);
 	});
 	it('does not replace a newer local edit or pause with a stale GET', () => {
-		const before = { ...queue, revisions: { p: 'one' }, paused: true };
-		expect(reconcileQueueRefresh(before, { ...before, revisions: { p: 'two' } }, snapshot)).toBe(false);
+		const before = { ...queue, revision: 1, paused: true };
+		expect(reconcileQueueRefresh(before, { ...before, revision: 2 }, snapshot)).toBe(false);
 		expect(reconcileQueueRefresh(before, { ...before, paused: false }, snapshot)).toBe(false);
 	});
 	it('never follows an unrelated branch, a cycle, or a new local send', () => {
@@ -112,7 +119,7 @@ describe('queue actions', () => {
 				headers: expect.objectContaining({ Authorization: 'Bearer token' })
 			})
 		);
-		expect(body()).toEqual({ parent_id: 'reply', ids: ['b', 'a', 'c'], action: 'reorder', order });
+		expect(body()).toEqual({ parent_id: 'reply', ids: ['b', 'a', 'c'], expected_revision: 0, action: 'reorder', order });
 		expect(queue.ids).toEqual(['b', 'a', 'c']);
 		expect(api.stop).not.toHaveBeenCalled();
 	});
@@ -131,7 +138,7 @@ describe('queue actions', () => {
 				ids: ['b', 'a', 'c'],
 				...change,
 				...(change.action === 'resume' ? { expected_done: !queue.running } : {}),
-				...(['clear', 'resume'].includes(change.action) ? { revisions: {} } : {})
+				expected_revision: 0
 			});
 		}
 		expect(api.stop).not.toHaveBeenCalled();
@@ -141,17 +148,15 @@ describe('queue actions', () => {
 		const { queue, api, body, post } = setup();
 		const updated = serverQueue({
 			...context,
-			pending: context.pending.map((m) =>
-				m.id === 'b' ? { ...m, meta: { ...m.meta, queue_revision: 'new' } } : m
-			)
+			reply: { ...context.reply, meta: { queue_revision: 2 } }
 		})!;
 		await updateQueue(queue, { action: 'clear' }, api);
-		expect(body().revisions).toEqual({});
+		expect(body().expected_revision).toBe(0);
 		api.current = () => updated;
 		expect(await updateQueue(queue, { action: 'resume' }, api)).toBe(false);
 		expect(post).toHaveBeenCalledTimes(1);
 		await updateQueue(updated, { action: 'resume' }, api);
-		expect(body().revisions).toEqual({ b: 'new' });
+		expect(body().expected_revision).toBe(2);
 	});
 
 	it('explains why a blocked resume did not start a turn', async () => {
@@ -185,22 +190,20 @@ describe('queue actions', () => {
 	it('checks revisions for individual removals', async () => {
 		const { queue, api, body } = setup();
 		await updateQueue(queue, { action: 'remove', message_id: 'c' }, api);
-		expect(body().revisions).toEqual({});
+		expect(body().expected_revision).toBe(0);
 	});
 
-	it('only stops the original reply after confirmed pause', async () => {
+	it('pauses without cancelling the original reply', async () => {
 		const { queue, api, body } = setup(200, true);
-		const done = updateQueue(queue, { action: 'stop-pause' }, api);
+		expect(await updateQueue(queue, { action: 'pause' }, api)).toBe(true);
+		expect(body()).toEqual({ parent_id: 'reply', ids: queue.ids, expected_revision: 0, action: 'pause' });
 		expect(api.stop).not.toHaveBeenCalled();
-		await done;
-		expect(body()).toEqual({ parent_id: 'reply', ids: queue.ids, action: 'pause' });
-		expect(api.stop).toHaveBeenCalledWith(false, 'reply');
 	});
 
 	it('does not stop on failed or unconfirmed pause', async () => {
 		for (const status of [200, 403, 500]) {
 			const { queue, api } = setup(status, false);
-			expect(await updateQueue(queue, { action: 'stop-pause' }, api)).toBe(false);
+			expect(await updateQueue(queue, { action: 'pause' }, api)).toBe(false);
 			expect(api.error).toHaveBeenCalled();
 			expect(api.stop).not.toHaveBeenCalled();
 		}
@@ -208,7 +211,7 @@ describe('queue actions', () => {
 
 	it('reports conflicts and reloads without stopping or retrying', async () => {
 		const { queue, post, api } = setup(409);
-		expect(await updateQueue(queue, { action: 'stop-pause' }, api)).toBe(false);
+		expect(await updateQueue(queue, { action: 'resume' }, api)).toBe(false);
 		expect(post).toHaveBeenCalledTimes(1);
 		expect(api.error).toHaveBeenCalled();
 		expect(api.reload).toHaveBeenCalledTimes(1);
@@ -221,10 +224,10 @@ describe('queue actions', () => {
 		await updateQueue(queue, { action: 'move', id: 'c', to: 0 }, api);
 		expect(post).not.toHaveBeenCalled();
 		api.current = () => queue;
-		const done = updateQueue(queue, { action: 'stop-pause' }, api);
+		const done = updateQueue(queue, { action: 'pause' }, api);
 		api.current = () => ({ ...queue, parentId: 'next' });
-		await done;
-		expect(api.stop).not.toHaveBeenCalled();
+		expect(await done).toBe(false);
+		expect(api.reload).not.toHaveBeenCalled();
 	});
 });
 
@@ -244,6 +247,18 @@ const context = {
 };
 
 describe('server queue controls', () => {
+	it.each(['7', true, -1, 1.5, Number.MAX_SAFE_INTEGER + 1])(
+		'treats imported assistant revision %s as zero', (queue_revision) => {
+			const reply = { ...context.reply, meta: { queue_revision } };
+			const queue = serverQueue({ ...context, reply, pending: [] })!;
+			expect(queue.revision).toBe(0);
+			expect(mergeLiveReply(reply, { meta: { queue_revision: 2 } }).meta.queue_revision).toBe(0);
+			expect(reconcileQueueRefresh(queue, queue, {
+				currentId: reply.id, messages: { [reply.id]: reply }
+			})).toBe(false);
+		}
+	);
+
 	it('warns that remote tools may still be running after cancellation, not ordinary pause', () => {
 		const reply = { ...context.reply, done: true, meta: { queue_paused: true } };
 		expect(serverQueue({ ...context, reply })?.cancelled).toBeFalsy();
@@ -255,7 +270,7 @@ describe('server queue controls', () => {
 			chatId: 'chat',
 			parentId: 'reply',
 			ids: ['b', 'a', 'c'],
-			revisions: {},
+			revision: 0,
 			confirmed: true,
 			running: true,
 			paused: false
@@ -290,7 +305,7 @@ describe('server queue controls', () => {
 		expect(await updateQueue(optimistic, { action: 'clear' }, api)).toBe(false);
 		expect(post).not.toHaveBeenCalled();
 
-		const pause = updateQueue(confirmed, { action: 'stop-pause' }, api);
+		const pause = updateQueue(confirmed, { action: 'pause' }, api);
 		api.current = () => optimistic;
 		expect(await pause).toBe(false);
 		expect(api.stop).not.toHaveBeenCalled();

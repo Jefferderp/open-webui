@@ -71,6 +71,13 @@ class NativeQueueTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([m['content'] for m in self.handler.await_args.args[1]['messages']], ['waiting'])
 
     async def test_late_stop_cannot_replace_reopened_or_completed_turn(self):
+        await self.check_late_stop()
+
+    async def test_off_still_rejects_late_native_saves(self):
+        self.user.settings = NS(ui={'fork': {'enhancedQueue': False, 'sidebarActivity': False}})
+        await self.check_late_stop()
+
+    async def check_late_stop(self):
         async def interrupt(*args):
             async with base.Chats.edit_message_output(self.chat, 'r') as reply:
                 reply.update(done=done, content='newer', meta={'run_id': run_id}, output=[{'id': 'new'}])
@@ -100,6 +107,13 @@ class NativeQueueTest(unittest.IsolatedAsyncioTestCase):
         self.finished.assert_awaited_once()
         await self.idle()
         self.handler.assert_awaited_once()
+
+    async def test_off_preserves_upstream_save_for_legacy_reply_without_run_id(self):
+        self.user.settings = NS(ui={'fork': {'enhancedQueue': False, 'sidebarActivity': False}})
+        async with base.Chats.edit_message_output(self.chat, 'r') as reply:
+            reply['meta'] = {}
+        await self.native()
+        self.finished.assert_awaited_once()
 
     async def test_off_keeps_legacy_stop(self):
         self.user.settings = NS(ui={'fork': {'enhancedQueue': False, 'sidebarActivity': False}})

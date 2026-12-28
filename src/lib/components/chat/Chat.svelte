@@ -4310,7 +4310,6 @@
 				chatLoadController.signal.aborted || (chatIdProp && chatIdProp !== $chatId)
 					? null
 					: managedQueue,
-			stop: stopResponse,
 			reload: () => loadChat(),
 			error: (message) => toast.error($i18n.t(message))
 		});
@@ -7464,6 +7463,7 @@
 										: 'z-10'}"
 								>
 									<MessageInput
+										loadEarlierTurns={() => messagesRef?.loadEarlierTurns()}
 										{selectedMachineId}
 										machineSelectionEnabled={!machineFixed}
 										disabled={!canUseMachine}

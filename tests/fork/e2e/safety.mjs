@@ -5,7 +5,8 @@ const reply = (prompt) => `Fixture reply for ${prompt}`;
 const chatPath = (id) => `/v1/chats/${id}`;
 const contents = (rows) => rows.map((row) => row.content);
 const queueAction = ({ current, pending }, action) => ({
-	action, parent_id: current.id, ids: pending.map((row) => row.id), expected_done: !!current.done
+	action, parent_id: current.id, ids: pending.map((row) => row.id), expected_done: !!current.done,
+	expected_revision: current.meta?.queue_revision ?? 0
 });
 
 // Use the disposable browser session's cookies. Read the persisted tree rather
@@ -219,7 +220,14 @@ export async function safety(p, { base, provider, state, release, until, act, bu
 		const { start, hold, next, path, chat } = await heldChat(kind);
 		const last = `last-${kind}`;
 		const change = async (action) => api(path + '/queue', queueAction(await tree(path), action));
-		if (kind === 'resume') assert.equal((await change('pause')).paused, true);
+		if (kind === 'resume') {
+			assert.equal((await change('pause')).paused, true);
+			const delayed = queueAction(await tree(path), 'resume');
+			assert.equal((await change('resume')).paused, false);
+			assert.equal((await change('pause')).paused, true);
+			await api(path + '/queue', delayed, 409);
+			assert.equal((await tree(path)).current.meta.queue_paused, true);
+		}
 		if (kind === 'auto') {
 			assert.equal((await submit('invalid', 1, chat, 'not-listed', 400)).detail, 'Model not found');
 		}

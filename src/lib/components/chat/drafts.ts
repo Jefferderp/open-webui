@@ -42,59 +42,50 @@ export function draftStorage(
 	let saved: string | undefined;
 	// A navigation flush can settle after reopening the same composer. A late
 	// success must not clear its replacement's recovery, nor a failure replace it.
-	let observed: string | null;
-	let observedSaved: string | null;
-	let observedInput: string | null;
-	let observedExtra: string | null;
+	const recoveryKeys = [recoveryKey, savedKey, extraKey];
+	const allKeys = [inputKey, ...recoveryKeys];
+	const observed: Record<string, string | null> = {};
 	const unchanged = () =>
 		(!claimed || owners.get(inputKey) === ownerToken) &&
-		storage.getItem(recoveryKey) === observed &&
-		storage.getItem(savedKey) === observedSaved &&
-		storage.getItem(extraKey) === observedExtra;
+		recoveryKeys.every((key) => storage.getItem(key) === observed[key]);
+	function write(key: string, value?: string) {
+		if (value === undefined || observed[key] === value) return;
+		storage.setItem(key, value);
+		observed[key] = value;
+	}
+	function remove(key: string) {
+		storage.removeItem(key);
+		observed[key] = null;
+	}
 	function save(text: string, previous?: string, extra?: string) {
 		try {
 			if (!unchanged()) return;
 			// Write the unseen copy first, before replacing the primary recovery.
-			if (extra !== undefined) {
-				storage.setItem(extraKey, extra);
-				observedExtra = extra;
-			}
-			if (previous !== undefined) {
-				storage.setItem(savedKey, previous);
-				observedSaved = previous;
-			}
+			write(extraKey, extra);
+			write(savedKey, previous);
 			// Removing an empty recovery would expose the stale OFF input again.
-			storage.setItem(recoveryKey, text);
-			observed = text;
+			write(recoveryKey, text);
 		} catch {
 			// Keep the in-memory choices even when storage is full.
 		}
 	}
 	try {
-		const recovered = observed = storage.getItem(recoveryKey);
-		observedSaved = storage.getItem(savedKey);
-		observedInput = storage.getItem(inputKey);
-		observedExtra = storage.getItem(extraKey);
-		offText = observedExtra ?? undefined;
-		saved = observedSaved ?? undefined;
+		for (const key of allKeys) observed[key] = storage.getItem(key);
+		const recovered = observed[recoveryKey];
+		saved = observed[savedKey] ?? undefined;
 		if (livePrompt !== undefined) {
 			// The live editor supersedes the OFF debounce, not a separate
 			// unresolved recovery. Store every distinct choice before replacing it.
+			let extra: string | undefined;
 			if (recovered !== null && recovered !== livePrompt && recovered !== saved) {
 				if (saved === undefined || saved === livePrompt) saved = recovered;
-				else {
-					storage.setItem(extraKey, recovered);
-					observedExtra = offText = recovered;
-				}
+				else extra = recovered;
 			}
-			save(livePrompt, saved);
-			if (observed === livePrompt && observedInput !== null) {
-				storage.removeItem(inputKey);
-				observedInput = null;
-			}
+			save(livePrompt, saved, extra);
+			if (observed[recoveryKey] === livePrompt && observed[inputKey] !== null) remove(inputKey);
 		} else {
 			if (recovered !== null) local = recovered;
-			const off = JSON.parse(observedInput ?? 'null')?.prompt;
+			const off = JSON.parse(observed[inputKey] ?? 'null')?.prompt;
 			if (typeof off === 'string' && off !== local) {
 				if (local === undefined) local = off;
 				else if (saved === undefined) saved = off;
@@ -110,7 +101,7 @@ export function draftStorage(
 			claimed = true;
 			owners.set(inputKey, ownerToken);
 		},
-		off: offText,
+		off: offText ?? observed[extraKey] ?? undefined,
 		local,
 		saved,
 		save,
@@ -120,8 +111,8 @@ export function draftStorage(
 			// the most recent editor can reclaim a completely empty namespace.
 			try {
 				if (owners.get(inputKey) !== ownerToken) return;
-				if ([inputKey, recoveryKey, savedKey, extraKey].every(k => storage.getItem(k) === null)) {
-					observed = observedSaved = observedExtra = observedInput = null;
+				if (allKeys.every((key) => storage.getItem(key) === null)) {
+					for (const key of allKeys) observed[key] = null;
 				}
 			} catch {
 				// Storage is unavailable.
@@ -130,16 +121,9 @@ export function draftStorage(
 		discard() {
 			try {
 				if (!unchanged()) return;
-				storage.removeItem(recoveryKey);
-				storage.removeItem(savedKey);
-				storage.removeItem(extraKey);
-				observedExtra = null;
+				for (const key of recoveryKeys) remove(key);
 				// The user may have switched sync off again while a PUT was in flight.
-				if (storage.getItem(inputKey) === observedInput) {
-					storage.removeItem(inputKey);
-					observedInput = null;
-				}
-				observed = observedSaved = null;
+				if (storage.getItem(inputKey) === observed[inputKey]) remove(inputKey);
 			} catch {
 				// Browser storage may be blocked. The server choice still applies.
 			}

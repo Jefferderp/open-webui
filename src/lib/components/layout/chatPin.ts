@@ -1,31 +1,8 @@
-import { getAllTags, getChatPinnedStatusById, toggleChatPinnedStatusById } from '$lib/apis/chats';
-import { tags } from '$lib/stores';
+import { getChatPinnedStatusById, toggleChatPinnedStatusById } from '$lib/apis/chats';
 import { refreshSidebar } from '$lib/stores/chatList';
 import { movePin } from '$lib/stores/pins';
 import { getAccessToken } from '$lib/stores/session';
 import { isSavedChatId } from '$lib/utils/chatId';
-
-export async function refreshChatMenus() {
-	await Promise.all([
-		refreshSidebar(getAccessToken()),
-		getAllTags(getAccessToken()).then((value) => tags.set(value))
-	]);
-}
-
-export async function toggleChatPin(
-	chatId: string,
-	onPinChange?: (chat: { pinned: boolean; folder_id: string | null }) => void | Promise<void>
-) {
-	const chat = await toggleChatPinnedStatusById(getAccessToken(), chatId);
-	try {
-		if (!onPinChange && typeof chat?.pinned !== 'boolean') throw new Error('Invalid pin response');
-		if (chat.pinned) await movePin(getAccessToken(), chatId);
-	} finally {
-		// The pin already changed, even if saving its order failed.
-		if (!onPinChange) await refreshChatMenus();
-	}
-	await onPinChange?.(chat);
-}
 
 // A dropdown closes on selection and can reopen before its write finishes.
 const pending = new Map<string, Promise<void>>();
@@ -53,8 +30,18 @@ export function openChatPin(
 		const shown = await pinned;
 		const current = await read();
 		if (!isCurrent(chatId)) return;
-		if (current !== shown) return refreshChatMenus();
-		await toggleChatPin(chatId);
+		if (current !== shown) {
+			await refreshSidebar(getAccessToken());
+			return;
+		}
+		const chat = await toggleChatPinnedStatusById(getAccessToken(), chatId);
+		try {
+			if (typeof chat?.pinned !== 'boolean') throw new Error('Invalid pin response');
+			if (chat.pinned) await movePin(getAccessToken(), chatId);
+		} finally {
+			// A committed pin remains visible even if ordering failed.
+			await refreshSidebar(getAccessToken());
+		}
 	};
 	return {
 		pinned,

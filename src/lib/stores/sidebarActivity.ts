@@ -58,26 +58,22 @@ export function createSidebarActivity(
 		controller = new AbortController();
 		const { signal } = controller;
 		while (pending.size && !signal.aborted) {
-			const ids = [...pending].slice(0, 200);
-			const before = ids.map((id) => state.details.get(id));
-			ids.forEach((id) => pending.delete(id));
+			const loading = [...pending].slice(0, 200);
+			loading.forEach((id) => pending.delete(id));
 			try {
-				const result = await load(ids, signal);
+				const result = await load(loading, signal);
 				if (signal.aborted) return;
-				ids.forEach((id, i) => {
-					const row = result[id];
-					const current = state.details.get(id);
-					if (current !== before[i]) {
-						// A live terminal event wins, but it doesn't carry the queue count.
-						// Only merge that field for the same reply, never across branches.
-						if (current?.message_id && current.message_id === row?.message_id) {
-							current.queued = row.queued;
-						}
-						return;
+				for (const id of loading) {
+					const previous = state.details.get(id);
+					// Removed or invalidated during this request; the next batch owns it.
+					if (!previous || pending.has(id)) continue;
+					const row = { ...result[id] };
+					// Live completions can precede the native list's updated_at change.
+					if (row.status === 'completed' && row.message_id === previous.message_id) {
+						row.unread = previous.unread ?? (previous.status === 'unfinished' ? true : undefined);
 					}
-					const unread = row?.message_id === before[i]?.message_id ? before[i]?.unread : undefined;
-					state.details.set(id, { ...row, unread });
-				});
+					state.details.set(id, row);
+				}
 				set(state);
 			} catch {
 				// Native indicators still work. Retry on reconnect or the next queue change.
@@ -124,10 +120,7 @@ export function createSidebarActivity(
 				request(id);
 			} else if (old) {
 				// A native list refresh can be the only evidence of a missed socket event.
-				const missedStop = old.active && !chat.active && state.details.get(id)?.status === 'unfinished';
-				if (old.updated_at !== chat.updated_at || (!old.active && chat.active) || missedStop) {
-					request(id);
-				}
+				if (old.updated_at !== chat.updated_at || !!old.active !== !!chat.active) request(id);
 				if (old.last_read_at !== chat.last_read_at && typeof chat.last_read_at === 'number') {
 					setUnread(id, !chat.last_read_at || (chat.updated_at ?? 0) > chat.last_read_at);
 				}
@@ -143,13 +136,13 @@ export function createSidebarActivity(
 
 	function setUnread(id: string | undefined, unread: boolean) {
 		if (!account) return;
-		const rows = id ? [state.details.get(id)] : state.details.values();
 		let changed = false;
-		for (const row of rows) {
-			if (row?.status === 'completed' && row.unread !== unread) {
-				row.unread = unread;
-				changed = true;
-			}
+		for (const key of id ? [id] : state.details.keys()) {
+			const row = state.details.get(key);
+			if (!row || row.unread === unread) continue;
+			if (row.status !== 'completed' && row.unread === undefined) continue;
+			row.unread = unread;
+			changed = true;
 		}
 		if (changed) set(state);
 	}
@@ -158,56 +151,31 @@ export function createSidebarActivity(
 		const row = state.details.get(id);
 		if (!row || !data) return;
 		const payload = data.data;
-		// List notifications can identify the prompt, and the last run to stop can
-		// belong to a sibling branch. Reconcile at chat scope before gating replies.
-		if (data.type === 'chat:list') {
-			if (typeof payload?.last_read_at === 'number') return setUnread(id, payload.last_read_at === 0);
-			return request(id);
+		if (data.type === 'chat:list' && typeof payload?.last_read_at === 'number') {
+			return setUnread(id, payload.last_read_at === 0);
 		}
-		if (data.type === 'chat:reload' || data.type === 'chat:queue:changed') return request(id);
-		if (data.type === 'chat:active' && payload?.active === false) {
-			if (!row.status || row.status === 'unfinished' || row.message_id !== message_id) request(id);
-			return;
-		}
+		// Allow a subsequent read to win while the server confirms this reply.
 		if (
-			data.type !== 'chat:active' &&
-			message_id &&
-			row.message_id &&
-			row.message_id !== message_id
-		)
-			return;
-		if (data.type === 'chat:active' && payload?.active) {
-			// A completed row may receive delayed activation from another branch.
-			// Reconcile against the database instead of reopening a finished turn.
-			if (row.message_id && row.status && row.status !== 'unfinished') return request(id);
-			if (row.status === 'unfinished' && row.message_id === message_id) return;
-			state.details.set(id, {
-				message_id,
-				queued: row.queued,
-				started: Date.now() / 1000,
-				status: 'unfinished'
-			});
-		} else if (
-			data.type === 'chat:message:error' ||
-			(data.type === 'chat:completion' && payload?.error)
-		) {
-			state.details.set(id, { ...row, status: 'failed', unread: false });
-		} else if (
-			(data.type === 'chat:runs:cancel' ||
-				(data.type === 'chat:completion' && payload?.interrupted)) &&
-			row.status !== 'failed'
-		) {
-			state.details.set(id, { ...row, status: 'interrupted', unread: false });
-		} else if (
 			data.type === 'chat:completion' &&
 			payload?.done &&
-			row.status !== 'failed' &&
-			row.status !== 'interrupted' &&
-			row.status !== 'completed'
+			!payload.error &&
+			!payload.interrupted &&
+			row.status === 'unfinished' &&
+			(!message_id || message_id === row.message_id)
 		) {
-			state.details.set(id, { ...row, status: 'completed', unread: true });
-		} else return;
-		set(state);
+			row.unread ??= true;
+		}
+		// Events may belong to a prompt or sibling branch. Only the current
+		// server snapshot identifies the displayed reply and its queue.
+		if (
+			data.type === 'chat:list' ||
+			data.type === 'chat:reload' ||
+			data.type === 'chat:queue:changed' ||
+			data.type === 'chat:active' ||
+			data.type === 'chat:message:error' ||
+			data.type === 'chat:runs:cancel' ||
+			(data.type === 'chat:completion' && (payload?.done || payload?.error || payload?.interrupted))
+		) request(id);
 	}
 
 	return {

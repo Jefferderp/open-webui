@@ -11,6 +11,11 @@
 			'Open chats and pages directly instead of in workspace tabs.'
 		],
 		[
+			'turnNavigation',
+			'Navigate assistant replies',
+			'Use floating arrows to jump between the starts of replies instead of scrolling to the bottom.'
+		],
+		[
 			'sidebarControls',
 			'Chat controls in the right sidebar',
 			'Use the sliders in the chat header for the system prompt, temperature and other chat settings instead of the composer pop-up.'

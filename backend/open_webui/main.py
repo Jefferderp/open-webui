@@ -270,7 +270,7 @@ from open_webui.utils.chat_variables import (
 )
 from open_webui.utils.embeddings import generate_embeddings
 from open_webui.utils.fork_settings import fork_enabled
-from open_webui.utils.fork_queue import cancel_pending_approval, finalize_cancelled_reply
+from open_webui.utils.fork_queue import cancel_pending_approval, finalize_cancelled_reply, pause_before_cancel
 from open_webui.utils.headers import get_headers_and_cookies
 from open_webui.utils.images.connections import migrate_legacy_image_config
 from open_webui.utils.json_codec import JSONCodec
@@ -2372,8 +2372,15 @@ async def cancel_runs_by_chat_id_endpoint(request: Request, chat_id: str, user=D
             chat, user.id, await list_run_ids_by_item_id(request.app.state.redis, chat_id)
         )
         result = {'status': True, 'message': 'No runs found.'}
+        paused = None
+        if run_ids and chat.user_id == user.id and fork_enabled(user, 'enhancedQueue'):
+            paused = await pause_before_cancel(chat_id, active_only=True)
         for run_id in run_ids:
             result = await stop_run(request.app.state.redis, run_id)
+        if paused:
+            from open_webui.utils.subagents import notify_queue_change
+
+            await notify_queue_change(chat_id, user.id, paused)
 
     if not socket_id and str(result.get('message', '')).startswith('No runs found'):
         messages_map = await Chats.get_messages_map_by_chat_id(chat_id) or {}

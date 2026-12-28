@@ -1,9 +1,8 @@
 import { beforeEach, expect, it, vi } from 'vitest';
 import { getAllTags, getChatPinnedStatusById, toggleChatPinnedStatusById } from '$lib/apis/chats';
-import { tags } from '$lib/stores';
 import { refreshSidebar } from '$lib/stores/chatList';
 import { movePin } from '$lib/stores/pins';
-import { openChatPin, toggleChatPin } from './chatPin';
+import { openChatPin } from './chatPin';
 
 vi.mock('$lib/stores/session', () => ({ getAccessToken: () => 'session' }));
 vi.mock('$lib/stores/pins', () => ({ movePin: vi.fn() }));
@@ -49,8 +48,7 @@ it.each([true, false])(
 		if (pinned) expect(movePin).toHaveBeenCalledWith('session', 'saved');
 		else expect(movePin).not.toHaveBeenCalled();
 		expect(refreshSidebar).toHaveBeenCalledWith('session');
-		expect(getAllTags).toHaveBeenCalledWith('session');
-		expect(tags.set).toHaveBeenCalledWith(['work']);
+		expect(getAllTags).not.toHaveBeenCalled();
 	}
 );
 
@@ -126,7 +124,7 @@ it('refreshes after a committed pin even if ordering fails', async () => {
 	vi.mocked(movePin).mockRejectedValueOnce(new Error('order'));
 	await expect(openChatPin('saved', true, false, false)!.toggle()).rejects.toThrow('order');
 	expect(refreshSidebar).toHaveBeenCalledWith('session');
-	expect(tags.set).toHaveBeenCalledWith(['work']);
+	expect(getAllTags).not.toHaveBeenCalled();
 });
 
 it('does not order an invalid write response, and a fresh lookup can recover', async () => {
@@ -138,31 +136,10 @@ it('does not order an invalid write response, and a fresh lookup can recover', a
 	expect(await openChatPin('saved', true, false, false)!.pinned).toBe(true);
 });
 
-it('leaves the upstream sidebar action available when the open-chat option is off', async () => {
-	expect(openChatPin('saved', false, false, false)).toBeNull();
-	const result = { pinned: true, folder_id: null };
-	vi.mocked(toggleChatPinnedStatusById).mockResolvedValue(result);
-	const onPinChange = vi.fn();
-	await toggleChatPin('saved', onPinChange);
-	expect(getChatPinnedStatusById).not.toHaveBeenCalled();
-	expect(toggleChatPinnedStatusById).toHaveBeenCalledTimes(1);
-	expect(movePin).toHaveBeenCalledWith('session', 'saved');
-	expect(onPinChange).toHaveBeenCalledWith(result);
-	expect(refreshSidebar).not.toHaveBeenCalled();
-});
-
-it('preserves the sidebar callback and its folder information', async () => {
-	const result = { pinned: false, folder_id: 'folder' };
-	vi.mocked(toggleChatPinnedStatusById).mockResolvedValue(result);
-	const onPinChange = vi.fn();
-	await toggleChatPin('saved', onPinChange);
-	expect(onPinChange).toHaveBeenCalledWith(result);
-	expect(refreshSidebar).not.toHaveBeenCalled();
-});
-
 it('does not reorder or refresh after a failed toggle', async () => {
 	vi.mocked(toggleChatPinnedStatusById).mockRejectedValue(new Error('denied'));
-	await expect(toggleChatPin('saved')).rejects.toThrow('denied');
+	vi.mocked(getChatPinnedStatusById).mockResolvedValue(false);
+	await expect(openChatPin('saved', true, false, false)!.toggle()).rejects.toThrow('denied');
 	expect(movePin).not.toHaveBeenCalled();
 	expect(refreshSidebar).not.toHaveBeenCalled();
 });

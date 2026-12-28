@@ -44,7 +44,7 @@ from open_webui.models.chats import (
 )
 from open_webui.models.config import Config
 from open_webui.models.folders import Folders
-from open_webui.models.shared_chats import ChatShareMode, ShareChatForm, SharedChatResponse, SharedChats
+from open_webui.models.shared_chats import ChatShareMode, ShareChatForm, SharedChatResponse, SharedChats, without_pending_turns
 from open_webui.models.tags import TagModel, Tags, get_tag_id
 from open_webui.models.users import UserModel
 from open_webui.routers import chat_drafts
@@ -62,7 +62,7 @@ from open_webui.utils.auth import bearer_security, get_admin_user, get_current_u
 from open_webui.utils.chat_fork import build_fork_history
 from open_webui.utils.context_compaction import compact_chat_branch, get_chat_context_usage
 from open_webui.utils.json_codec import JSONCodec
-from open_webui.utils.fork_queue import QueueChange, change_queue, clone_transcript, pause_before_delete
+from open_webui.utils.fork_queue import QueueChange, change_queue, clone_transcript, pause_before_cancel, transcript_copy
 from open_webui.utils.misc import get_message_list
 from open_webui.utils.models import get_all_models
 from open_webui.utils.tool_permissions import DEFAULT_TOOL_PERMISSIONS_AUTO_PROMPT, get_tool_permissions_auto_config
@@ -201,10 +201,16 @@ async def chat_response(chat, tags=None, db=None) -> ChatResponse:
     return (await chat_responses([chat], tags=tags, db=db))[0]
 
 
-async def shared_chat_response(chat, user=None, db=None):
+async def shared_chat_response(chat, user=None, db=None, *, share_link=False):
     from open_webui.models.users import Users
 
     data = (await chat_response(chat, db=db)).model_dump()
+    if share_link or user is None or chat.user_id != user.id:
+        # Also covers old snapshots and direct reads by Continue collaborators.
+        data['chat'] = without_pending_turns(data['chat'])
+        history = data['chat'].get('history') or {}
+        if data.get('current_message_id') and data['current_message_id'] not in (history.get('messages') or {}):
+            data['current_message_id'] = history.get('currentId')
     if user is None or chat.user_id != user.id:
         data['variables'] = {}
         for key in ('params', 'tool_servers', 'tool_ids', 'filter_ids', 'variables'):
@@ -1001,9 +1007,17 @@ async def import_chats(
     await require_chat_import_permission(request, user, db)
 
     try:
+        # An export is an owner backup, not a portable execution context. Only
+        # import its transcript; leave the original (including unsent text) intact.
+        imports = []
         for chat_form in form_data.chats:
-            set_message_authors(chat_form.chat, user)
-        chats = await Chats.import_chats(user.id, form_data.chats, db=db)
+            chat = transcript_copy(without_pending_turns(Chats._clean_null_bytes(chat_form.chat)))
+            set_message_authors(chat, user)
+            current = chat_form.current_message_id
+            if current not in Chats._history_messages(chat, user.id):
+                current = Chats.get_current_message_id(chat)
+            imports.append(chat_form.model_copy(update={'chat': chat, 'current_message_id': current}))
+        chats = await Chats.import_chats(user.id, imports, db=db)
         responses = await chat_responses(chats, db=db)
         await Tags.ensure_tags_exist(
             list({tag_id for response in responses for tag_id in response.meta.get('tags', [])}), user.id, db=db
@@ -1416,7 +1430,7 @@ async def get_shared_chat_by_id(
                 else await Chats.get_chat_by_share_id(share_id, db=db)
             )
             if chat:
-                data = await shared_chat_response(chat, user, db=db)
+                data = await shared_chat_response(chat, user, db=db, share_link=True)
                 data['write_access'] = live
                 data['chat']['share_mode'] = shared.chat.get('share_mode')
                 return data
@@ -2034,7 +2048,7 @@ async def delete_chat_by_id(
 
         owner = await Users.get_user_by_id(chat.user_id, db=db)
     if fork_enabled(owner, 'enhancedQueue'):
-        await pause_before_delete(id)
+        await pause_before_cancel(id)
 
     # Cancel any in-flight LLM tasks (streaming, title/tags generation) before
     # deleting the chat to prevent orphaned requests.
@@ -2334,10 +2348,14 @@ async def clone_shared_chat_by_id(
             detail=ERROR_MESSAGES.NOT_FOUND,
         )
 
+    view = (await shared_chat_response(chat, user, db=db, share_link=True))['chat']
+    # The flat list must line up with the filtered view; retain original history
+    # for clone_transcript's managed-queue check even if enhancements are off.
+    source = {**chat.chat, 'messages': without_pending_turns(chat.chat).get('messages', [])}
     updated_chat = {
-        **clone_transcript(chat.chat, user, shared=(await shared_chat_response(chat, user, db=db))['chat']),
+        **clone_transcript(source, user, shared=view),
         'originalChatId': chat.id,
-        'branchPointMessageId': chat.chat['history']['currentId'],
+        'branchPointMessageId': view['history']['currentId'],
         'title': f'Clone of {chat.title}',
     }
     messages = list((updated_chat.get('history', {}).get('messages') or {}).values())

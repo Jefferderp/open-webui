@@ -4109,9 +4109,26 @@ def _clean_background_text(content: str) -> str:
     ).strip()
 
 
+async def _generate_chat_title(ctx, model_id, messages, user, *, content_fallback='', fallback=''):
+    res = await generate_title(
+        ctx['request'], {'model': model_id, 'messages': messages, 'chat_id': ctx['metadata']['chat_id']}, user
+    )
+    if not res or not isinstance(res, dict):
+        return None  # Upstream distinguishes no response from a malformed title.
+    try:
+        choices = res.get('choices', [])
+        if len(choices) == 1:
+            message = choices[0].get('message', {})
+            raw = message.get('content') or message.get('reasoning_content') or content_fallback
+            title = JSONCodec.loads(raw[raw.find('{') : raw.rfind('}') + 1]).get('title')
+            if isinstance(title, str) and title.strip():
+                return title
+    except Exception:
+        log.debug('Could not parse generated title', exc_info=True)
+    return fallback
+
+
 async def _two_stage_title(ctx, messages, model_id, enabled, user):
-    if len(messages) != 2:
-        return
     prompt, reply = messages
     if prompt['role'] != 'user' or reply['role'] != 'assistant':
         return
@@ -4150,18 +4167,11 @@ async def _two_stage_title(ctx, messages, model_id, enabled, user):
     title = None
     if enabled:
         try:
-            res = await generate_title(
-                ctx['request'], {'model': model_id, 'messages': inputs, 'chat_id': chat_id}, user
-            )
-            choices = res.get('choices', []) if isinstance(res, dict) else []
-            if len(choices) == 1:
-                message = choices[0]['message']
-                raw = message.get('content') or message.get('reasoning_content') or ''
-                title = JSONCodec.loads(raw[raw.find('{') : raw.rfind('}') + 1]).get('title')
+            title = await _generate_chat_title(ctx, model_id, inputs, user)
         except Exception:
             log.debug('Could not generate %s title', stage, exc_info=True)
 
-    if not isinstance(title, str) or not title.strip():
+    if not title:
         if not initial:
             return  # Never replace a good prompt title with a failed refinement.
         title = text[:100].rstrip() + '...' if len(text) > 100 else text
@@ -4250,25 +4260,26 @@ async def background_tasks_handler(ctx):
     if message and 'model' in message:
         model_id = ctx.get('model', {}).get('id', message['model'])
         if tasks and messages:
+            upstream_title = TASKS.TITLE_GENERATION in tasks
             branch_expected_title = None
-            if (
-                TASKS.TITLE_GENERATION in tasks
-                and is_saved_chat_id(metadata.get('chat_id'))
-                and fork_enabled(user, 'twoStageTitles')
-            ):
-                # A rename or completed refinement clears the marker. Never let a
-                # late first turn or regeneration fall through to an unguarded write.
-                tasks = dict(tasks)
-                enabled = tasks.pop(TASKS.TITLE_GENERATION)
+            if upstream_title and is_saved_chat_id(metadata.get('chat_id')) and fork_enabled(user, 'twoStageTitles'):
+                # Never fall through to an unguarded write after a rename or a late reply.
+                upstream_title = False
                 try:
-                    if ctx.get('initial_title') or len(messages) <= 2:
-                        await _two_stage_title(ctx, messages, model_id, enabled, verified_user)
-                    elif not (metadata.get('regeneration_message_id') or metadata.get('assistant_message_id')):
-                        # A branch includes inherited context and requests a normal upstream title.
+                    if len(messages) == 2:
+                        await _two_stage_title(ctx, messages, model_id, tasks[TASKS.TITLE_GENERATION], verified_user)
+                    elif (
+                        len(messages) > 2 and not ctx.get('initial_title')
+                        and not metadata.get('regeneration_message_id') and not metadata.get('assistant_message_id')
+                        and metadata.get('expected_chat_title') is not None
+                    ):
+                        # Only the first turn after a branch point uses inherited context.
                         chat = await Chats.get_chat_metadata_by_id(metadata['chat_id'])
-                        if chat and 'auto_title' not in (chat.meta or {}):
-                            branch_expected_title = metadata.get('expected_chat_title') or (chat.chat or {}).get('title') or 'New Chat'
-                            tasks[TASKS.TITLE_GENERATION] = enabled
+                        if chat and 'auto_title' not in (chat.meta or {}) and (
+                            (chat.chat or {}).get('branchPointMessageId') == messages[-3]['id']
+                        ):
+                            branch_expected_title = metadata['expected_chat_title']
+                            upstream_title = True
                 except Exception:
                     log.exception('Error generating two-stage chat title')
 
@@ -4330,7 +4341,7 @@ async def background_tasks_handler(ctx):
                         pass
 
             if is_saved_chat_id(metadata.get('chat_id')):  # Only update titles and tags for saved chats
-                if TASKS.TITLE_GENERATION in tasks:
+                if upstream_title:
                     user_message = replace_skill_mentions_with_labels(get_last_user_message(messages) or '').strip()
                     if len(user_message) > 100:
                         user_message = user_message[:100].rstrip() + '...'
@@ -4350,69 +4361,21 @@ async def background_tasks_handler(ctx):
                         await event_emitter({'type': 'chat:title', 'data': title})
                         expected_title = title
                     if tasks[TASKS.TITLE_GENERATION]:
-                        res = await generate_title(
-                            request,
-                            {
-                                'model': model_id,
-                                'messages': messages,
-                                'chat_id': metadata['chat_id'],
-                            },
-                            user,
+                        generated = await _generate_chat_title(
+                            ctx, model_id, messages, user,
+                            content_fallback=message.get('content', user_message),
+                            fallback=expected_title or user_message,
                         )
+                        if generated is not None:
+                            title = generated
+                            if title and await Chats.update_chat_title_by_id(
+                                metadata['chat_id'], title, expected_title=expected_title or branch_expected_title
+                            ):
+                                await event_emitter({'type': 'chat:title', 'data': title})
 
-                        if res and isinstance(res, dict):
-                            if len(res.get('choices', [])) == 1:
-                                response_message = res.get('choices', [])[0].get('message', {})
-
-                                title_string = (
-                                    response_message.get('content')
-                                    or response_message.get(
-                                        'reasoning_content',
-                                    )
-                                    or message.get('content', user_message)
-                                )
-                            else:
-                                title_string = ''
-
-                            title_string = title_string[title_string.find('{') : title_string.rfind('}') + 1]
-
-                            try:
-                                title = JSONCodec.loads(title_string).get('title', expected_title or user_message)
-                            except Exception as e:
-                                title = ''
-
-                            if not isinstance(title, str) or not title.strip():
-                                title = expected_title or user_message
-                            updated = None
-                            if title:
-                                updated = await Chats.update_chat_title_by_id(
-                                    metadata['chat_id'], title, expected_title=expected_title or branch_expected_title
-                                )
-
-                            if updated:
-                                await event_emitter(
-                                    {
-                                        'type': 'chat:title',
-                                        'data': title,
-                                    }
-                                )
-
-                    if (
-                        title is None
-                        and user_message
-                        and len(messages) == 2
-                        and (not messages_map or len(messages_map) <= 2)
-                    ):
-                        title = user_message
-
-                        await Chats.update_chat_title_by_id(metadata['chat_id'], title)
-
-                        await event_emitter(
-                            {
-                                'type': 'chat:title',
-                                'data': title,
-                            }
-                        )
+                    if title is None and user_message and len(messages) == 2 and len(messages_map) <= 2:
+                        await Chats.update_chat_title_by_id(metadata['chat_id'], user_message)
+                        await event_emitter({'type': 'chat:title', 'data': user_message})
 
                 if TASKS.TAGS_GENERATION in tasks and tasks[TASKS.TAGS_GENERATION]:
                     res = await generate_chat_tags(

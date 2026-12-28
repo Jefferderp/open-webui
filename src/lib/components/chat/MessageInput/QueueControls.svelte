@@ -62,11 +62,7 @@
 	>
 		{queue.paused ? $i18n.t('Resume queue') : $i18n.t('Pause queue')}
 	</button>
-	{#if queue.running}
-		<button type="button" disabled={busy} on:click={() => apply({ action: 'stop-pause' })}>
-			{$i18n.t('Stop and pause')}
-		</button>
-	{/if}
+
 	{#if queue.ids.length}
 		<button
 			type="button"

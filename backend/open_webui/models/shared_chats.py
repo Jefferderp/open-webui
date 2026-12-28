@@ -1,6 +1,7 @@
 import logging
 import time
 import uuid
+from copy import deepcopy
 from typing import Literal, Optional
 
 from open_webui.internal.db import Base, JSONField, get_async_db_context
@@ -12,6 +13,53 @@ from sqlalchemy.orm import defer
 log = logging.getLogger(__name__)
 
 ChatShareMode = Literal['continue'] | None
+
+
+def without_pending_turns(chat: dict) -> dict:
+    """Exclude unsent turns before stripping authors' metadata. Keep live replies live."""
+    history = chat.get('history') or {}
+    rows = history.get('messages') or {}
+    flat = chat.get('messages') or []
+
+    def pending(row):
+        return row.get('role') == 'user' and (row.get('meta') or {}).get('status') == 'pending'
+
+    removed = {mid for mid, row in rows.items() if pending(row)}
+    removed.update(row['id'] for row in flat if row.get('id') and pending(row))
+    if not removed and not any(map(pending, flat)):
+        return chat
+
+    result = deepcopy(chat)
+    files = []
+
+    def discard(mid, row):
+        if mid in removed or pending(row):
+            files.extend(row.get('files') or [])
+            return True
+        if row.get('childrenIds'):
+            row['childrenIds'] = [child for child in row['childrenIds'] if child not in removed]
+        return False
+
+    if rows:
+        result['history']['messages'] = {
+            mid: row for mid, row in result['history']['messages'].items() if not discard(mid, row)
+        }
+    if flat:
+        result['messages'] = [row for row in result['messages'] if not discard(row.get('id'), row)]
+    for obj, key in ((result.get('history') or {}, 'currentId'), (result, 'currentId'), (result, 'branchPointMessageId')):
+        if obj.get(key) in removed:
+            tip = obj[key]
+            seen = set()
+            while tip in removed and tip not in seen:
+                seen.add(tip)
+                tip = rows.get(tip, {}).get('parentId')
+            obj[key] = tip if tip in rows and tip not in removed else None
+    if files and result.get('files'):
+        ids = {f['id'] for f in files if isinstance(f, dict) and isinstance(f.get('id'), str)}
+        result['files'] = [
+            f for f in result['files'] if f not in files and (not isinstance(f, dict) or f.get('id') not in ids)
+        ]
+    return result
 
 
 class ShareChatForm(BaseModel):
@@ -84,7 +132,7 @@ class SharedChatsTable:
                 chat_id=chat_id,
                 user_id=user_id,
                 title=chat.title,
-                chat={**chat.chat, 'share_mode': share_mode},
+                chat={**without_pending_turns(chat.chat), 'share_mode': share_mode},
                 created_at=now,
                 updated_at=now,
             )
@@ -113,7 +161,7 @@ class SharedChatsTable:
 
             shared_chat.title = chat.title
             shared_chat.chat = {
-                **chat.chat,
+                **without_pending_turns(chat.chat),
                 'share_mode': shared_chat.chat.get('share_mode'),
                 **(form_data.model_dump(exclude_unset=True) if form_data else {}),
             }
@@ -134,7 +182,7 @@ class SharedChatsTable:
                     if chat:
                         shared.chat = chat.chat
                         shared.title = chat.title
-                shared.chat = {**shared.chat, 'share_mode': share_mode}
+                shared.chat = {**without_pending_turns(shared.chat), 'share_mode': share_mode}
                 await db.commit()
 
     async def get_by_id(self, share_id: str, db: Optional[AsyncSession] = None) -> Optional[SharedChatModel]:

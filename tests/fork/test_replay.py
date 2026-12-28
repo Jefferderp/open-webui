@@ -3,6 +3,25 @@ import unittest
 
 
 class CopySafety(unittest.TestCase):
+    def test_non_text_or_tool_only_partial_does_not_replay_the_request(self):
+        from open_webui.utils.fork_queue import replayable_turns
+
+        user = {'role': 'user', 'id': 'u', 'content': 'old instruction'}
+        for content, output in [([{'type': 'image'}], []), ('working', [{'type': 'function_call'}])]:
+            reply = {'role': 'assistant', 'parentId': 'u', 'meta': {'queue_incomplete': True},
+                     'content': content, 'output': output}
+            with self.subTest(content=content):
+                self.assertEqual(replayable_turns([user, reply]), [])
+
+    def test_clone_of_live_partial_answer_cannot_replay_job(self):
+        from open_webui.utils.fork_queue import replayable_turns, transcript_copy
+
+        user = {'id': 'u', 'role': 'user', 'content': 'old job'}
+        partial = {'id': 'r', 'role': 'assistant', 'parentId': 'u', 'content': 'working', 'done': False}
+        copy = transcript_copy({'messages': [user, partial]})['messages']
+        follow = {'id': 'new', 'role': 'user', 'content': 'new question', 'parentId': 'r'}
+        self.assertEqual(replayable_turns([*copy, follow]), [follow])
+
     def test_clone_drops_statusless_internal_leaves_but_keeps_answered_reports(self):
         from open_webui.utils.fork_queue import transcript_copy
         rows = [

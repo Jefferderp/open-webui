@@ -26,13 +26,28 @@ class QueueChange(BaseModel):
     previous_id: str | None = None
     parent_id: str
     ids: list[str]
-    revisions: dict[str, str] | None = None
+    expected_revision: int | None = None
     require_paused: bool = False
     expected_done: bool | None = None
     order: list[str] | None = None
     message_id: str | None = None
     content: str | None = None
     expected_content: str | None = None
+
+
+def _queue_revision(value) -> int:
+    # Imported assistant counters must be safe integers in the browser too.
+    if type(value) is float and value.is_integer():
+        value = int(value)
+    return value if type(value) is int and 0 <= value < 2**53 else 0
+
+
+def advance_queue(reply, **changes):
+    # All writers hold the chat lock. A pause after a resume is a new decision,
+    # even when the ordered messages and the generation state are identical.
+    meta = reply.get('meta') or {}
+    revision = _queue_revision(meta.get('queue_revision'))
+    reply['meta'] = {**meta, **changes, 'queue_revision': _queue_revision(revision + 1)}
 
 
 def _resume_settings(run):
@@ -198,7 +213,7 @@ def transcript_copy(source: dict, *, view: dict | None = None) -> dict:
             row['childrenIds'] = [mid for mid in row['childrenIds'] if mid not in removed]
         if row.get('role') == 'assistant':
             meta = row.get('meta') or {}
-            for key in ('queue_paused', 'queue_error_acknowledged', 'run_id'):
+            for key in ('queue_paused', 'queue_revision', 'queue_error_acknowledged', 'run_id'):
                 meta.pop(key, None)
             # A copied tool request has no owning run. Keep the transcript but
             # never offer the original approval or replay an unfinished job.
@@ -213,17 +228,23 @@ def transcript_copy(source: dict, *, view: dict | None = None) -> dict:
     return result
 
 
-async def pause_before_delete(chat_id):
-    # Stopping a run wakes its completion callback before the chat is deleted.
-    # Mark queued parents under the same lock used to claim a turn first.
+async def pause_before_cancel(chat_id, *, active_only=False):
+    # Stop and delete can wake completion callbacks. Hold pending work under
+    # the same lock as dispatch; Stop only affects the current branch.
     async with Chats._chat_transaction(chat_id) as (db, chat):
         if not chat:
             return
+        if active_only and not await ChatMessages.has_queued_message(chat_id, chat.current_message_id, db=db):
+            return
         rows = await ChatMessages.get_messages_map_by_chat_id(chat_id, db=db) or {}
         for mid in {m.get('parentId') for m in rows.values() if pending_user_turn(m)}:
+            if active_only and mid != chat.current_message_id:
+                continue
             if parent := rows.get(mid):
-                parent['meta'] = {**(parent.get('meta') or {}), 'queue_paused': True}
+                advance_queue(parent, queue_paused=True)
                 await ChatMessages.upsert_message(mid, chat_id, chat.user_id, parent, db=db)
+                if active_only:
+                    return mid
 
 
 def unsuccessful_chunk(data: dict) -> bool:
@@ -301,7 +322,8 @@ async def recover_local_queues(redis):
                 if fork_enabled(user, 'sidebarActivity'):
                     meta['response_interrupted'] = True
             # Covers a crash between saving a completed reply and claiming the next turn.
-            reply['meta'] = {**meta, 'queue_paused': True}
+            reply['meta'] = meta
+            advance_queue(reply, queue_paused=True)
 
 
 def cancelled_meta(user) -> dict:
@@ -397,11 +419,16 @@ def replayable_turns(chain: list[dict]) -> list[dict]:
     kept = []
     for row in chain:
         meta = row.get('meta') or {}
+        # A partial text answer is context, not a revoked instruction. An
+        # activity flag alone is ambiguous (older Stops and in-flight clones).
+        text = row.get('content')
+        partial_text = (
+            meta.get('queue_incomplete') and isinstance(text, str) and text.strip()
+            and all(isinstance(item, dict) and item.get('type') == 'message' for item in row.get('output') or [])
+        )
         if row.get('role') == 'assistant' and (
-            # Earlier releases and copies of in-flight chats have only the
-            # explicit interruption marker. Missing token usage alone is fine.
-            meta.get('queue_cancelled') or meta.get('queue_incomplete')
-            or meta.get('response_interrupted') or row.get('error')
+            meta.get('queue_cancelled') or row.get('error')
+            or ((meta.get('response_interrupted') or meta.get('queue_incomplete')) and not partial_text)
         ):
             if kept and kept[-1].get('role') == 'user' and kept[-1].get('id') == row.get('parentId'):
                 kept.pop()
@@ -440,7 +467,7 @@ async def mark_launch_failed(chat_id, message_id, user_id):
             return
         reply['done'] = True
         reply['error'] = {'content': 'Could not start the queued reply. Retry this turn.'}
-        reply['meta'] = {**(reply.get('meta') or {}), 'queue_paused': True}
+        advance_queue(reply, queue_paused=True)
     await notify_queue_change(chat_id, user_id, message_id)
 
 
@@ -468,21 +495,17 @@ async def change_queue(request, chat_id, change: QueueChange, user):
                 raise HTTPException(409, 'Branch changed or still running. Refresh before switching queues.')
             chat.current_message_id = parent
             return {'paused': True}
-        if reply.get('role') != 'assistant' or chat.current_message_id != parent or ids != change.ids:
+        meta = dict(reply.get('meta') or {})
+        if (reply.get('role') != 'assistant' or chat.current_message_id != parent or ids != change.ids
+                or change.expected_revision != _queue_revision(meta.get('queue_revision'))):
             raise HTTPException(409, 'Queue changed. Refresh before retrying.')
         if action == 'resume' and chat.archived:
             raise HTTPException(409, 'Unarchive this chat before resuming.')
-        if action in ('clear', 'remove', 'resume'):
-            revisions = {m['id']: m['meta']['queue_revision'] for m in items if m['meta'].get('queue_revision')}
-            if revisions != (change.revisions or {}):
-                raise HTTPException(409, 'Queue changed. Refresh before retrying.')
-
-        meta = dict(reply.get('meta') or {})
         # A delayed Resume must not acknowledge a failure or stop that occurred
         # after the click. Old tabs must refresh before resuming.
         if action == 'resume' and (not meta.get('queue_paused') or change.expected_done != bool(reply.get('done'))):
             raise HTTPException(409, 'Turn changed. Review it before resuming.')
-        dirty = []
+        dirty = [parent]
         if action == 'reorder':
             if not change.order or sorted(change.order) != sorted(ids):
                 raise HTTPException(422, 'Expected an exact permutation of pending messages.')
@@ -500,6 +523,7 @@ async def change_queue(request, chat_id, change: QueueChange, user):
             if not change.content.strip() and not item.get('files'):
                 raise HTTPException(422, 'Expected text or attachments.')
             item['content'] = change.content
+            # Older DELETE clients rely on this marker, not on the parent version.
             item['meta']['queue_revision'] = str(uuid4())
             dirty.append(change.message_id)
         elif action in ('clear', 'remove'):
@@ -515,15 +539,14 @@ async def change_queue(request, chat_id, change: QueueChange, user):
                     await resume_settings(db, chat, mid, item=True)
             await ChatMessages.delete_message_ids_by_chat_id(chat_id, removed, db=db)
             reply['childrenIds'] = [mid for mid in reply.get('childrenIds', []) if mid not in removed]
-            dirty.append(parent)
         else:
             meta['queue_paused'] = action == 'pause' or has_pending_tool_approval(reply.get('output'))
             if not meta['queue_paused'] and not ids:
                 await resume_settings(db, chat, parent)
             if action == 'resume' and needs_review(reply):
                 meta['queue_error_acknowledged'] = True
-            reply['meta'] = meta
-            dirty.append(parent)
+        reply['meta'] = meta
+        advance_queue(reply)
         for mid in dirty:
             await ChatMessages.upsert_message(mid, chat_id, user.id, messages[mid], db=db)
         saved = chat.chat or {}

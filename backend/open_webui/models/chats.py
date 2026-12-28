@@ -1306,7 +1306,7 @@ class ChatTable:
                         'meta': {
                             **{
                                 key: existing_meta[key]
-                                for key in ('voice', 'run_id', 'response_started_at', 'response_ended_at', 'queue_paused', 'queue_error_acknowledged')
+                                for key in ('voice', 'run_id', 'response_started_at', 'response_ended_at', 'queue_paused', 'queue_revision', 'queue_error_acknowledged')
                                 if key in existing_meta
                             },
                             **incoming_meta,
@@ -1410,6 +1410,15 @@ class ChatTable:
             parent_id = None
             if user_message:
                 existing = messages.get(user_message_id)
+                if not existing:
+                    # A normal send may have been held by a pause after leaving the browser.
+                    await ChatMessages.reject_retired_submission(db, chat_id, user_message_id)
+                elif chat.user_id == user.id:
+                    from open_webui.utils.subagents import _managed_item
+
+                    # The pause may have ended since this submission was accepted.
+                    if _managed_item(existing):
+                        return {'queued': True}
                 if existing and existing.get('role') != 'user':
                     raise HTTPException(403, 'You can only regenerate replies to user messages.')
                 parent_id = existing.get('parentId') if existing else user_message.get('parentId')
@@ -1552,13 +1561,32 @@ class ChatTable:
                 self._repair_chat_current_id(chat)
 
                 history = chat.get('history', {})
-                parent_id = ((history.get('messages') or {}).get(message_id) or {}).get('parentId')
+                messages = history['messages']
+                target = messages.get(message_id) or {}
+                parent_id = target.get('parentId')
+                # Keep the original roles: deletion also removes direct children,
+                # but reparents grandchildren whose settings must survive.
+                roles = {mid: row.get('role') for mid, row in messages.items()}
                 deleted_ids = self.delete_message_from_history(history, message_id, preserve_queue)
                 await ChatMessages.delete_message_ids_by_chat_id(id, deleted_ids, db=session)
                 if not deleted_ids:
                     chat_item.current_message_id = self.get_current_message_id(chat)
 
                     return ChatModel.model_validate(chat_item).model_copy(update={'chat': chat})
+
+                from open_webui.utils.fork_queue import pending_user_turn
+
+                # Same private namespaces as resume_settings, without decrypting
+                # discarded instructions. This runs under the message delete lock.
+                keys = {f'item:{mid}' if roles[mid] == 'user' else mid for mid in deleted_ids}
+                if parent_id and pending_user_turn(target) and not any(
+                    row.get('parentId') == parent_id and pending_user_turn(row) for row in messages.values()
+                ):
+                    keys.add(parent_id)
+                await session.execute(delete(ChatViewState).where(
+                    ChatViewState.chat_id == id,
+                    ChatViewState.user_id.in_([f'queue:{chat_item.user_id}:{key}' for key in keys]),
+                ))
 
                 for mid, message in (history.get('messages') or {}).items():
                     if message.get('parentId') == parent_id or mid == parent_id:

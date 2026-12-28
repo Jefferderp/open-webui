@@ -31,7 +31,7 @@ Run after those checks, in the existing environment. The version guard intention
 
 Restart with the original service command. Hard-refresh the UI on each client. Check login, old chats, files, models and settings before resuming normal use. If you see the first-run setup page, stop immediately and check paths and environment; do not create another admin.
 
-## Upgrading to Fork Settings (0.14.3+queue.10)
+## Upgrading to Fork Settings (0.14.3+queue.11)
 
 The 0.13.5 commands above are for the older queue-only release. For the new features, use the backup and shutdown steps above. Test on a **copy** before crossing upstream versions: 0.14.3 can migrate your database. Use Python supported by the target version and allow dependency upgrades.
 
@@ -39,8 +39,8 @@ The 0.13.5 commands above are for the older queue-only release. For the new feat
 (
   set -euo pipefail
   cd "$(mktemp -d)"
-  base=https://github.com/Jefferderp/open-webui/releases/download/v0.14.3-queue.10
-  wheel=open_webui-0.14.3+queue.10-py3-none-any.whl
+  base=https://github.com/Jefferderp/open-webui/releases/download/v0.14.3-queue.11
+  wheel=open_webui-0.14.3+queue.11-py3-none-any.whl
   curl -fLsS --retry 3 "$base/SHA256SUMS" -o SHA256SUMS
   curl -fLsS --retry 3 "$base/${wheel/+/%2B}" -o "$wheel"
   sha256sum --check SHA256SUMS
@@ -58,18 +58,36 @@ instruction for review. A provider returning only `[DONE]` is not proof of succe
 Check whether the previous action actually ran before choosing **Resume queue**.
 Resume sends the next waiting turn, not a retry of the interrupted one.
 
-**Stop** now holds pending work in enhanced queues. **Stop and pause** explicitly
-pauses before requesting cancellation, even if the queue is empty. Neither guarantees
-that a remote tool has terminated or rolls back changes. Inspect the target system
-before resuming. Cancelled and failed turns stay visible in the saved transcript but
-are omitted as pairs from the enhanced queue's replay of saved history. This does not
-erase provider memory. Use Regenerate only if you mean to retry the original request.
+**Pause queue** lets the current turn finish. **Stop** holds pending work and
+requests cancellation. It cannot guarantee remote tools have stopped or undo
+their changes. Inspect the target system before resuming.
+
+A truncated plain-text answer remains available for follow-up questions.
+Explicitly cancelled turns, errors and interrupted turns with empty or tool output
+remain visible but are omitted as pairs during enhanced replay. This does not erase
+provider memory. Use Regenerate only if you mean to retry the original request.
+
+After upgrading, reload all clients before managing queues. A control request without
+the current queue revision returns 409; review the latest queue rather than retrying
+the old action. Existing queues need no database migration.
 
 Each new queued item records the selected model and supported generation options.
+It does not inherit variables or system instructions from the preceding request.
 The model label is the selection, not a guarantee about a router's downstream choice.
 Keep the same `WEBUI_SECRET_KEY` across restarts. If a saved selection cannot be
 read, copy the pending text, remove the item and queue it again with the intended model.
 Archive holds queued work; duplicating a chat copies the transcript, not pending work.
+
+Shares and Continue links exclude pending instructions, even with sequential queues
+turned off. Revoke and recreate older sensitive shares; prior access cannot be undone.
+Treat private exports as sensitive: they can include waiting prompts and attachment
+names. Import restores the transcript, not pending jobs. Save pending work separately.
+
+Dispatching, removing or clearing a managed item now records its submission ID as
+an opaque receipt until chat deletion. Replaying that submission returns 409 even
+after switching modes. This cannot detect submissions already retired before the
+upgrade or a new submission with the same text. It does not guarantee exactly-once
+execution by a remote service.
 
 For expired sessions, sign back in to the **same account in the same tab** and reopen
 the chat. If a recovery copy differs, compare it with the server version before choosing.

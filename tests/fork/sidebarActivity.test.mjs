@@ -19,6 +19,7 @@ test('late failure from an older reply cannot mark the new reply failed', async 
 	await flush();
 	store.event({ ...event('chat:active', { active: true }), message_id: 'old' });
 	store.event({ ...event('chat:message:error'), message_id: 'old' });
+	await flush();
 	assert.equal(get(store).details.get('a').status, 'completed');
 });
 
@@ -70,13 +71,17 @@ test('chat:list carries the user message id, not the cached assistant id', async
 });
 
 test('replayed completion cannot undo a read; explicit mark unread restores the check', async () => {
-	const store = await watchOne(async () => ({ a: { message_id: 'reply', status: 'unfinished' } }));
+	const row = { message_id: 'reply', status: 'unfinished' };
+	const store = await watchOne(async () => ({ a: row }));
+	row.status = 'completed';
 	const done = replyEvent('reply', 'chat:completion', { done: true });
 	const status = () => activityFor(get(store), { id: 'a' }).status;
 	store.event(done);
+	await flush();
 	assert.equal(status(), 'completed');
 	store.read('a');
 	store.event(done);
+	await flush();
 	assert.equal(status(), null);
 	store.event(event('chat:list', { last_read_at: 0 }));
 	assert.equal(status(), 'completed');
@@ -96,9 +101,12 @@ test('opening a snapshot completion clears it even if the filtered row was unmou
 
 test('folder refresh after a missed read supersedes the live unread flag', async () => {
 	const chat = { id: 'a', updated_at: 40, last_read_at: 20 };
-	const store = await watchOne(async () => ({ a: { message_id: 'reply', status: 'unfinished' } }), chat);
+	const row = { message_id: 'reply', status: 'unfinished' };
+	const store = await watchOne(async () => ({ a: row }), chat);
+	row.status = 'completed';
 	store.event(replyEvent('reply', 'chat:completion', { done: true }));
 	store.watch('main', [{ ...chat, last_read_at: 40 }]);
+	await flush();
 	assert.equal(activityFor(get(store), chat).status, null);
 	store.configure(null);
 });
@@ -218,12 +226,24 @@ test('live terminal states survive stale bootstrap, reset on retry, and read cle
 	store.event(event('chat:active', { active: false }));
 	finish({ a: { status: 'completed' } });
 	await flush();
+	assert.notEqual(status(true), 'completed');
+	finish({ a: { status: 'failed' } });
+	await flush();
 	assert.equal(status(true), 'failed');
 	store.event(event('chat:active', { active: true }));
 	store.event(event('chat:runs:cancel'));
+	await flush();
+	finish({ a: { status: 'interrupted' } });
+	await flush();
 	assert.equal(status(true), 'interrupted');
 	store.event(event('chat:active', { active: true }));
+	await flush();
+	finish({ a: { status: 'unfinished', message_id: 'retry' } });
+	await flush();
 	store.event(event('chat:completion', { done: true }));
+	await flush();
+	finish({ a: { status: 'completed', message_id: 'retry' } });
+	await flush();
 	assert.equal(status(), 'completed');
 	store.read('a');
 	assert.equal(status(), null);
@@ -231,30 +251,30 @@ test('live terminal states survive stale bootstrap, reset on retry, and read cle
 });
 
 test('missing token accounting does not interrupt a finished reply', async () => {
-	const store = createSidebarActivity(async () => ({}), writable({}));
-	store.configure('me');
-	store.watch('main', chats);
-	await flush();
+	let row = {};
+	const store = await watchOne(async () => ({ a: row }));
+	row = { status: 'completed' };
 	store.event(event('chat:completion', { done: true, usage: { incomplete: true } }));
+	await flush();
 	assert.equal(activityFor(get(store), { id: 'a' }, true).status, 'completed');
 	store.configure(null);
 });
 
 test('new turn replaces interrupted time, incomplete replies never show a success check', async () => {
-	const store = createSidebarActivity(
-		async () => ({ a: { started: 12, status: 'unfinished', message_id: 'old' } }),
-		writable({})
-	);
-	store.configure('me');
-	store.watch('main', chats);
-	await flush();
+	let row = { started: 12, status: 'unfinished', message_id: 'old' };
+	const store = await watchOne(async () => ({ a: row }));
+	row = { ...row, started: 42, message_id: 'new' };
 	const start = { ...event('chat:active', { active: true }), message_id: 'new' };
 	store.event(start);
+	await flush();
 	const started = activityFor(get(store), chats[0]).started;
-	assert.ok(started > 12);
+	assert.equal(started, 42);
 	store.event(start);
+	await flush();
 	assert.equal(activityFor(get(store), chats[0]).started, started);
+	row.status = 'interrupted';
 	store.event(event('chat:completion', { done: true, interrupted: true }));
+	await flush();
 	assert.equal(activityFor(get(store), { id: 'a' }, true).status, 'interrupted');
 	store.configure(null);
 });

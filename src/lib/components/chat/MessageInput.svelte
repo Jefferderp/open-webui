@@ -113,6 +113,7 @@
 	import VideoCamera from '../icons/VideoCamera.svelte';
 	import Wrench from '../icons/Wrench.svelte';
 	import ArrowUpLeft from '../icons/ArrowUpLeft.svelte';
+	import TurnNavigation from './MessageInput/TurnNavigation.svelte';
 	import Cube from '../icons/Cube.svelte';
 	import Sparkles from '../icons/Sparkles.svelte';
 	import Mic from '../icons/Mic.svelte';
@@ -180,6 +181,7 @@
 	export let chatId = '';
 	export let inputId = 'chat-input';
 	export let messagesContainerId = 'messages-container';
+	export let loadEarlierTurns: (() => Promise<boolean> | undefined) | null = null;
 	export let onTemporaryChange: ((value: boolean) => void) | null = null;
 	export let machineContext: MachineContext | null = null;
 	export let machineSelectionEnabled = true;
@@ -2106,7 +2108,11 @@
 							</div>
 						</div>
 					{/if}
-					{#if autoScroll === false && history?.currentId}
+					{#if history?.currentId && loadEarlierTurns && $settings?.fork?.turnNavigation !== false}
+						{#key `${chatId}:${history.currentId}`}
+							<TurnNavigation {messagesContainerId} {loadEarlierTurns} bind:autoScroll />
+						{/key}
+					{:else if autoScroll === false && history?.currentId}
 						<div
 							class=" absolute -top-12 start-0 end-0 flex justify-center z-30 pointer-events-none"
 						>

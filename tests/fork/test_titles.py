@@ -219,11 +219,18 @@ class TitleTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await Chats.get_chat_title_by_id(self.chat), 'Mine')
         self.emit.assert_not_awaited()
 
-    async def test_existing_branch_without_marker_keeps_upstream_title_request(self):
+    async def test_later_title_request_cannot_replace_manual_title(self):
         await self.start(auto=False)
         await asyncio.wait_for(self.initial_done.wait(), 3)
         await self.finish()
-        await Chats.update_chat_by_id(self.chat, {'branchPointMessageId': 'r', 'title': 'Clone of Original'})
+        await Chats.update_chat_by_id(self.chat, {'title': 'Mine'})
+        self.emit.reset_mock()
+        await self.next_turn()
+        self.generated.assert_not_awaited()
+        self.assertNotIn('chat:title', [call.args[0]['type'] for call in self.emit.await_args_list])
+        self.assertEqual(await Chats.get_chat_title_by_id(self.chat), 'Mine')
+
+    async def next_turn(self):
         ctx = await main.chat_completion(self.request, {
             'model': 'test', 'chat_id': self.chat, 'parent_id': 'r', 'id': 'branch',
             'user_message': {'role': 'user', 'id': 'q2', 'parentId': 'r', 'content': 'New topic'},
@@ -233,6 +240,14 @@ class TitleTest(unittest.IsolatedAsyncioTestCase):
             'done': True, 'content': 'Branch answer',
         })
         await middleware.background_tasks_handler(ctx)
+        return ctx
+
+    async def test_existing_branch_without_marker_keeps_upstream_title_request(self):
+        await self.start(auto=False)
+        await asyncio.wait_for(self.initial_done.wait(), 3)
+        await self.finish()
+        await Chats.update_chat_by_id(self.chat, {'branchPointMessageId': 'r', 'title': 'Clone of Original'})
+        ctx = await self.next_turn()
         self.generated.assert_awaited_once()
         self.assertEqual(len(self.generated.await_args_list[0].args[1]['messages']), 4)
         self.assertEqual(await Chats.get_chat_title_by_id(self.chat), 'Prompt')

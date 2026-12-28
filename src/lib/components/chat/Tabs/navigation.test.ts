@@ -1,6 +1,6 @@
 import { beforeEach, expect, it, vi } from 'vitest';
 import { goto } from '$app/navigation';
-import { createTabsState, mainChatTabId, openTab, setMainChatTab } from './tabs';
+import { createTabsState, mainChatTabId, openTab, openTabInSplit, setMainChatTab } from './tabs';
 import { classicHistory, navigatePage, panelTabs, startChat } from './navigation';
 
 vi.mock('$app/navigation', () => ({ goto: vi.fn() }));
@@ -19,35 +19,38 @@ it.each([
 	'/library'
 ])('routes %s instead of opening a split, except in upstream mode', (href) => {
 	const request = { href, label: 'title', inSplit: true };
-	const open = vi.fn();
-	navigatePage(request, true, open);
+	expect(navigatePage(request, true)).toBeUndefined();
 	expect(goto).toHaveBeenCalledWith(href);
-	expect(open).not.toHaveBeenCalled();
-	navigatePage(request, false, open);
-	expect(open).toHaveBeenCalledWith(request);
+	expect(navigatePage(request, false)?.href).toBe(origin + href);
 	expect(goto).toHaveBeenCalledTimes(1);
 });
 
-it.each(['https://other.test/notes/1', '/not-a-tab'])(
+it('replaces the addressed page without adding a history entry', () => {
+	navigatePage({ href: `${origin}/notes/1?edit#top`, label: '', replace: true }, true);
+	expect(goto).toHaveBeenCalledWith('/notes/1?edit#top', { replaceState: true });
+});
+
+it.each(['https://other.test/notes/1', '/not-a-tab', '/workspace/functions'])(
 	'does not expand allowed tab targets to %s',
 	(href) => {
-		const open = vi.fn();
-		navigatePage({ href, label: '' }, true, open);
-		expect(open).not.toHaveBeenCalled();
+		expect(navigatePage({ href, label: '' }, true)).toBeUndefined();
+		expect(navigatePage({ href, label: '' }, false)).toBeUndefined();
 		expect(goto).not.toHaveBeenCalled();
 	}
 );
 
 it('keeps tools but does not mount restored navigation tabs or erase the saved layout', () => {
 	let state = setMainChatTab(createTabsState(), true);
-	state = openTab(state, { id: 'files', kind: 'files', label: 'Files' });
+	state = openTabInSplit(state, { id: 'files', kind: 'files', label: 'Files' });
 	state = openTab(state, { id: 'note', kind: 'page', label: 'Note', href: '/notes/a' });
 	state = openTab(state, { id: 'chat', kind: 'chat', label: 'Chat', chatId: '1' });
 	const original = structuredClone(state);
 	const panels = panelTabs(state, true);
 	expect(panels.tabs.map((tab) => tab.id)).toEqual(['files']);
+	expect(panels.groups.map((group) => group.tabIds)).toEqual([['files']]);
 	expect(panels.activeId).toBe('files');
-	expect(panelTabs(state, false)).toEqual(original);
+	expect(panelTabs(state, false)).toBe(state);
+	expect(state).toEqual(original);
 });
 
 it('hides panels tied to unmounted chats without hiding the main or /side tools', () => {

@@ -8,9 +8,12 @@
 - **Chat controls in the right sidebar.** Use the sliders at the top right of a chat. The panel stays open alongside wide chats and remembers its width. Narrow panes use a drawer. Click **Default** beside Temperature or another parameter to override it; remove an override with ×. Merely opening the panel changes nothing. The separate Tabs button and any model-specific shortcuts remain available. Embedded composers without a chat header keep the pop-up.
 - Classic navigation, Pin/Unpin from the current chat menu, and Escape protection. With Escape protection on, Stop remains available beside Send while you compose a follow-up. Stop does not submit the draft.
 - Titles from the first prompt and again from the completed first turn. The second pass adds a model call when automatic titles are enabled.
-- Sequential queues in saved personal chats: one message per turn, including after the browser closes. Reorder, edit, clear, pause, resume or stop and pause. Leave upstream message queuing enabled. Resolve pending approvals before resuming. Drain or clear paused queues before switching modes: upstream can combine prompts and interrupt a running agent.
+- Sequential queues in saved personal chats: one message per turn, including after the browser closes. Reorder, edit, clear, pause or resume. Stop also holds pending work. Leave upstream message queuing enabled. Resolve pending approvals before resuming. Drain or clear paused queues before switching modes: upstream can combine prompts and interrupt a running agent.
 - Server-synced unsent drafts for New Chat and saved personal chats: the server now receives text **before you press Send**. Only completed, account-owned uploads sync; local files, inline images, temporary chats, and embedded composers do not. Disable before typing if you prefer browser-only drafts. Turning sync off does not erase existing saved drafts.
 - Live sidebar activity with elapsed time, queue counts, unread and failure indicators, plus an active filter.
+- **Navigate assistant replies.** The floating arrows step between reply starts on the visible branch. Turn off to restore Scroll to bottom.
+
+**Scope:** Keep changes tied to the switches above, safe handling of existing data, pip migration and automated releases. Leave general optimizations, provider-specific behavior and agent lifecycle changes upstream unless a requested feature depends on them. Turning a switch off must not authorize parked work or erase saved drafts.
 
 **[Install from pip or roll back](MIGRATION.md)** · [Wheel releases](https://github.com/Jefferderp/open-webui/releases) · [Builds](https://github.com/Jefferderp/open-webui/actions/workflows/queue-release.yml)
 

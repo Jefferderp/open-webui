@@ -447,9 +447,8 @@
 			// Opening a chat shows that chat, not the page it was left on; a chat tab in front stays there.
 			// A folder opens as it was left; opening it again from inside shows the folder itself.
 			if (isFolderSessionId(id)) {
-				if (!classicNavigation && id === lastFolderView && !pendingPageTab) panels = activateTab(panels, mainChatTabId);
+				if (id === lastFolderView && !pendingPageTab) panels = activateTab(panels, mainChatTabId);
 			} else if (
-				!classicNavigation &&
 				panels.tabs.some(
 					(tab) => activeIds.includes(tab.id) && tab.id !== mainChatTabId && tab.kind === 'page'
 				)
@@ -734,7 +733,7 @@
 	const toTabDomId = (id: string) => `chat-panel-${encodeURIComponent(id)}`;
 	$: displayedTabs = panelTabs(tabs, classicNavigation);
 	$: activeTabId = displayedTabs.activeId;
-	$: activeTab = displayedTabs.tabs.find((tab) => tab.id === displayedTabs.activeId);
+	$: activeTab = displayedTabs.tabs.find((tab) => tab.id === activeTabId);
 	$: contextTab =
 		activeTab?.id === mainChatTabId
 			? tabs.tabs.find((tab) => tab.id === tabs.history.at(-1))
@@ -884,11 +883,9 @@
 	// A folder's tabs are not there yet while the chat being left is still shown.
 	const isPanelViewReady = (id: string | null, entry: ChatViewEntry | null) =>
 		!isFolderSessionId(id) || entry?.chatId === id;
-	export const openPageTab = (request: PageRequest) =>
-		navigatePage(request, classicNavigation, openInTab);
-	const openInTab = (request: PageRequest) => {
-		const url = new URL(request.href, location.origin);
-		if (url.origin !== location.origin || !pageTabKey(url)) return;
+	export const openPageTab = (request: PageRequest) => {
+		const url = navigatePage(request, classicNavigation);
+		if (!url) return;
 		if (!viewReady || !isPanelViewReady(panelChatId, viewEntry)) {
 			pendingPageTab = request;
 			return;

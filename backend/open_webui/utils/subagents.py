@@ -33,6 +33,7 @@ from open_webui.utils.misc import (
 )
 from open_webui.utils.models import get_filtered_models
 from open_webui.utils.fork_queue import (
+    advance_queue,
     held, mark_launch_failed, notify_after_pause, pending_user_turn, position as _queue_position, replayable_turns, resume_settings,
 )
 from open_webui.utils.fork_settings import fork_enabled
@@ -167,6 +168,7 @@ async def append_queued_message(session, chat, user, user_message, reply, messag
     # Same-second writes and partial saves can reorder childrenIds. Allocate under the DB lock.
     meta = {'status': 'pending'}
     if enhanced:
+        advance_queue(reply)
         meta['queue_position'] = max(map(_queue_position, messages.values()), default=0) + 1
         if submission:
             # Keep private context out of message metadata and exported/shared history.
@@ -211,7 +213,9 @@ async def queue_user_message(
             reply = messages.get(parent_id)
             enhanced = fork_enabled(user, 'enhancedQueue')
             existing = messages.get(user_message['id'])
-            if enhanced and existing:
+            if not existing:
+                await ChatMessages.reject_retired_submission(session, chat_id, user_message['id'])
+            elif enhanced or _managed_item(existing):
                 # Retries can arrive after another client edited or reordered the item.
                 if pending_user_turn(existing) and (existing.get('user_id') or chat.user_id) == user.id:
                     return True
@@ -432,7 +436,7 @@ async def process_pending_internal_messages(
                 for mid in {m.get('parentId') for m in pending if _managed_item(m)}:
                     parent = messages.get(mid)
                     if parent and not (parent.get('meta') or {}).get('queue_paused'):
-                        parent['meta'] = {**(parent.get('meta') or {}), 'queue_paused': True}
+                        advance_queue(parent, queue_paused=True)
                         await ChatMessages.upsert_message(mid, parent_chat_id, user_id, parent, db=session)
                         paused.append(mid)
                 pending = [m for m in pending if not _managed_item(m)]
@@ -444,19 +448,23 @@ async def process_pending_internal_messages(
                 ]
             if enhanced:
                 # Filter before picking a batch, including the idle-run fallback.
-                parents = {m.get('parentId') for m in pending if pending_user_turn(m)}
-                # Pause can precede the first enqueue. Retain the same resume context in that case.
+                # Only legacy items and empty pauses need a fallback from the last run.
+                parents = {}
+                for item in pending:
+                    if pending_user_turn(item):
+                        mid = item.get('parentId')
+                        parents[mid] = parents.get(mid, False) or not item['meta'].get('queue_settings')
                 if (current.get('meta') or {}).get('queue_paused') and reply_id in (None, chat.current_message_id):
-                    parents.add(chat.current_message_id)
-                for mid in parents:
+                    parents.setdefault(chat.current_message_id, True)
+                for mid, needs_fallback in parents.items():
                     parent = messages.get(mid) or {}
                     # A completion must not select a different branch or restart an archived chat.
                     if not held(parent) and not chat.archived and mid == chat.current_message_id:
                         continue
-                    if parent.get('done') and (reply_id == mid or mid == chat.current_message_id):
+                    if needs_fallback and parent.get('done') and (reply_id == mid or mid == chat.current_message_id):
                         await resume_settings(session, chat, mid, save=run)
                     if not (parent.get('meta') or {}).get('queue_paused'):
-                        parent['meta'] = {**(parent.get('meta') or {}), 'queue_paused': True}
+                        advance_queue(parent, queue_paused=True)
                         await ChatMessages.upsert_message(mid, parent_chat_id, user_id, parent, db=session)
                         paused.append(mid)
                 # A claimed reply is durable before its run is registered. Another worker
@@ -483,7 +491,7 @@ async def process_pending_internal_messages(
             if enhanced and kind == 'queued' and parent_meta.get('queue_paused') is False:
                 # Consume under the same lock as the turn, even if two resumes race.
                 settings = await resume_settings(session, chat, parent_id)
-                if settings:
+                if settings and not first_meta.get('queue_settings'):
                     context = {**(run.get('chat_context') or {}), **settings.pop('chat_context', {})}
                     run = {**run, **settings, 'chat_context': context}
             if enhanced and kind == 'queued' and first_meta.get('queue_settings'):
@@ -491,11 +499,12 @@ async def process_pending_internal_messages(
                 if not selected:
                     # Never substitute another turn's prompt or tools after key rotation.
                     parent = messages[parent_id]
-                    parent['meta'] = {**parent_meta, 'queue_paused': True}
+                    advance_queue(parent, queue_paused=True)
                     await ChatMessages.upsert_message(parent_id, parent_chat_id, user_id, parent, db=session)
                     paused.append(parent_id)
                     return
-                run = {**run, 'machine_id': None, 'tool_ids': [], 'skill_ids': [], 'filter_ids': [], **selected}
+                # This is a new user request, not a continuation of the previous run.
+                run = {'model_id': first.get('model') or run['model_id'], **selected}
             if kind == 'timer' and first_meta.get('timer_id'):
                 timer = await Chats.get_chat_by_id(first_meta['timer_id'])
                 timer_run = ((timer.meta or {}).get('run') if timer else None) or {}

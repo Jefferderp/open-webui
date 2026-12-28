@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 import time
@@ -354,7 +355,20 @@ class ChatMessageModel(BaseModel):
 # Table Operations
 
 
+def _receipt_key(message_id: str) -> str:
+    # Fixed size, no user-provided text in the private view key.
+    return 'retired-queue:' + hashlib.sha256(message_id.encode()).hexdigest()
+
+
 class ChatMessageTable:
+    @staticmethod
+    async def reject_retired_submission(db, chat_id: str, message_id: str):
+        from fastapi import HTTPException
+        from open_webui.models.chat_views import ChatViewState
+
+        if await db.get(ChatViewState, (_receipt_key(message_id), chat_id)) is not None:
+            raise HTTPException(409, 'This queued submission has already been processed or removed. Refresh the chat.')
+
     @staticmethod
     def _apply_message_data(message: ChatMessage, data: dict, now: int) -> None:
         """Overwrite only the columns the payload carries, keeping the message's author and creation time."""
@@ -751,11 +765,22 @@ class ChatMessageTable:
         if not message_ids:
             return True
         async with nullcontext(db) if db is not None else get_async_db_context() as session:
-            await session.execute(
+            from open_webui.models.chat_views import ChatViewState
+
+            deleted = await session.execute(
                 delete(ChatMessage)
                 .where(ChatMessage.chat_id == chat_id)
                 .where(ChatMessage.id.in_({f'{chat_id}-{mid}' for mid in message_ids}))
+                .returning(ChatMessage.id, ChatMessage.role, ChatMessage.meta)
             )
+            # Claim, remove and clear retire the original ID in the same transaction.
+            # No content or settings; private receipts are deleted with the chat.
+            for key, role, meta in deleted:
+                if (role == 'user' and isinstance(meta, dict) and meta.get('status') == 'pending'
+                        and not meta.get('internal') and ('queue_position' in meta or meta.get('queue_settings'))):
+                    mid = key.removeprefix(f'{chat_id}-')
+                    session.add(ChatViewState(user_id=_receipt_key(mid), chat_id=chat_id,
+                                              state={}, updated_at=int(time.time())))
             if db is None:
                 await session.commit()
             else:

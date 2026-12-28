@@ -97,6 +97,14 @@
 		messagesLoading = false;
 	};
 
+	$: hasEarlier = messages[0]?.parentId != null && messages[0].parentId !== branchPointMessageId;
+	export const loadEarlierTurns = async () => {
+		if (messagesLoading || !hasEarlier) return false;
+		const first = messages[0].id;
+		await loadMoreMessages();
+		return messages[0]?.id !== first;
+	};
+
 	let pendingRebuild = null;
 	let lastCurrentId = null;
 
@@ -563,15 +571,15 @@
 	};
 </script>
 
-<div class={className}>
+<div class={className} data-turn-list>
 	{#if Object.keys(history?.messages ?? {}).length == 0 || (branchPointMessageId && history?.currentId === branchPointMessageId)}
 		<ChatPlaceholder modelIds={selectedModels} {atSelectedModel} {onSelect} />
 	{:else}
 		<div class="w-full pt-2">
 			{#key chatId}
-				<section class="w-full" aria-labelledby="chat-conversation">
+				<section class="w-full" aria-labelledby="chat-conversation" data-earlier={hasEarlier}>
 					<h2 class="sr-only" id="chat-conversation">{$i18n.t('Chat Conversation')}</h2>
-					{#if messages.at(0)?.parentId !== null && messages.at(0)?.parentId !== branchPointMessageId}
+					{#if hasEarlier}
 						<Loader
 							on:visible={(e) => {
 								console.log('visible');
@@ -628,7 +636,7 @@
 					</ul>
 					<BackgroundWork {threads} onOpen={onOpenThreads} />
 				</section>
-				<div class="pb-18" />
+				<div class="pb-18" data-turn-tail />
 				{#if bottomPadding}
 					<div class="  pb-6" />
 				{/if}

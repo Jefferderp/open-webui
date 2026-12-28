@@ -150,12 +150,16 @@ class Output:
     async def save(self, done=False, *, cancelled=False):
         async with self.lock:
             async with Chats.edit_message_output(self.metadata['chat_id'], self.metadata['message_id']) as message:
-                if message is None and not cancelled:
+                if message is None:
+                    if cancelled:
+                        raise asyncio.CancelledError('Agent no longer owns this reply')
                     raise ValueError('Agent chat message no longer exists')
                 # A late provider must neither overwrite nor emit for a finished or reopened reply.
+                owner = (message.get('meta') or {}).get('run_id')
+                check_owner = owner is not None or fork_enabled(self.user, 'enhancedQueue') or fork_enabled(self.user, 'sidebarActivity')
                 if (
-                    not message or message.get('role') != 'assistant' or message.get('done') is not False
-                    or (message.get('meta') or {}).get('run_id') != self.metadata.get('run_id')
+                    message.get('role') != 'assistant' or message.get('done') is not False
+                    or (check_owner and owner != self.metadata.get('run_id'))
                 ):
                     raise asyncio.CancelledError('Agent no longer owns this reply')
                 # Approval responses arrive through another request/worker. Never overwrite them.

@@ -15,7 +15,16 @@ class ResumeTest(unittest.IsolatedAsyncioTestCase):
 
     async def states(self):
         async with base.get_async_db() as db:
-            return list(await db.scalars(select(ChatViewState.state).where(ChatViewState.chat_id == self.chat)))
+            rows = await db.execute(select(ChatViewState.user_id, ChatViewState.state).where(
+                ChatViewState.chat_id == self.chat))
+            settings = []
+            for key, state in rows:
+                if key.startswith('retired-queue:'):
+                    self.assertRegex(key, r'^retired-queue:[0-9a-f]{64}$')
+                    self.assertEqual(state, {})
+                else:
+                    settings.append(state)
+            return settings
 
     async def test_queued_request_keeps_explicit_workspace_skills(self):
         import open_webui.main as main
@@ -60,6 +69,34 @@ class ResumeTest(unittest.IsolatedAsyncioTestCase):
             self.request, self.chat, self.user.id, {'model_id': 'test', 'machine_id': 'previous'}, reply_id='r'
         )
         self.assertEqual(self.handler.await_args.args[1].get('machine_id'), 'selected')
+
+    async def test_item_snapshot_does_not_inherit_the_previous_request(self):
+        await base.queue.queue_user_message(self.request, self.chat, self.user, {
+            'id': 'a', 'parentId': 'r', 'content': 'next',
+        }, 'r', submission={'model_id': 'chosen', 'machine_id': None})
+        await base.ChatMessages.upsert_message('r', self.chat, self.user.id, {'done': True})
+        await base.queue.process_pending_internal_messages(self.request, self.chat, self.user.id, {
+            'model_id': 'test', 'system_prompt': 'old instructions', 'variables': {'old': 'value'},
+            'machine_id': 'previous', 'tool_ids': ['previous-tool'],
+        }, reply_id='r')
+        form = self.handler.await_args.args[1]
+        self.assertEqual(form['model'], 'chosen')
+        self.assertEqual(form['variables'], {})
+        self.assertEqual(form['tool_ids'], [])
+        self.assertNotIn('machine_id', form)
+        self.assertNotIn('old instructions', repr(form['messages']))
+
+    async def test_paused_item_has_only_its_own_snapshot(self):
+        await base.queue.queue_user_message(self.request, self.chat, self.user, {
+            'id': 'a', 'parentId': 'r', 'content': 'next',
+        }, 'r', submission={'model_id': 'chosen', 'chat_context': {'params': {'temperature': 0}}})
+        await self.manage('pause', ['a'])
+        await base.QueueTest.finish(self)
+        self.assertEqual(len(await self.states()), 1)
+        await self.manage('resume', ['a'])
+        self.handler.assert_awaited_once()
+        self.assertEqual(self.handler.await_args.args[1]['params'], {'temperature': 0})
+        self.assertEqual(await self.states(), [])
 
     async def test_idle_resume_uses_private_run(self):
         await self.enqueue('a')
