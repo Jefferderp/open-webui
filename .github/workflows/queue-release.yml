@@ -3,8 +3,14 @@ on:
   push:
     branches: [queue]
   schedule:
-    - cron: '23 */6 * * *'
+    - cron: '23 6 * * *'
   workflow_dispatch:
+    inputs:
+      mode:
+        description: 'maintenance: normal release checks; audit: only if due, no release; verify: read-only now'
+        type: choice
+        default: maintenance
+        options: [maintenance, audit, verify]
 permissions:
   contents: read
 concurrency:
@@ -12,10 +18,13 @@ concurrency:
   cancel-in-progress: false
 jobs:
   plan:
-    if: github.repository == 'Jefferderp/open-webui' && github.ref == 'refs/heads/queue'
+    if: github.repository == 'Jefferderp/open-webui' && github.ref == 'refs/heads/queue' && github.event.repository.default_branch == 'queue'
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 10
+    env:
+      MODE: ${{ inputs.mode || 'maintenance' }}
     outputs:
+      report: ${{ steps.audit.outputs.report }}
       publish: ${{ steps.plan.outputs.publish }}
       upstream: ${{ steps.plan.outputs.upstream }}
       stamp: ${{ steps.plan.outputs.stamp }}
@@ -31,6 +40,10 @@ jobs:
           version=$(gh api "$repo/contents/FORK_VERSION?ref=$GITHUB_SHA" --jq .content | base64 -d)
           [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+\+queue\.[0-9]+$ ]]
           base=${version%+*}
+          if [[ $MODE == verify ]]; then
+            echo 'audit=true' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           if [[ $GITHUB_EVENT_NAME != push ]]; then
             tag=$(gh api repos/open-webui/open-webui/releases/latest --jq 'select(.draft == false and .prerelease == false) | .tag_name')
             [[ $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
@@ -43,19 +56,103 @@ jobs:
           status=$(curl -sS --retry 3 -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $GH_TOKEN" \
             "$GITHUB_API_URL/$repo/releases/tags/$target")
           case $status in
-            200) echo "Already published $target"; exit 0 ;;
+            200)
+              echo "Already published $target"
+              [[ $GITHUB_EVENT_NAME != push ]] || exit 0
+              # Skip even the checkout on ordinary days. Full Git history is authoritative below.
+              last=$(gh api "$repo/commits?sha=$GITHUB_SHA&path=.github/release-audit.md&per_page=1" --jq '.[0].commit.committer.date // empty')
+              if [[ -n $last ]]; then
+                stamp=$(date -ud "$last" +%s)
+                if (( $(date -u +%s) / 86400 - stamp / 86400 < 30 )); then
+                  echo 'Published wheel audit not due yet.'
+                  exit 0
+                fi
+              fi
+              echo 'audit=true' >> "$GITHUB_OUTPUT"
+              exit 0 ;;
             404) echo "Preparing $target" ;;
             *) echo "Release check failed: HTTP $status" >&2; exit 1 ;;
           esac
+          if [[ $MODE != maintenance ]]; then
+            echo 'Release pending; audit deferred. No publication in audit mode.'
+            exit 0
+          fi
           {
             echo "stamp=$(date +%s)"
             echo "version=$version"
             echo 'publish=true'
           } >> "$GITHUB_OUTPUT"
 
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        if: steps.plan.outputs.audit == 'true'
+        with:
+          fetch-depth: 0
+          sparse-checkout: .github
+          persist-credentials: false
+      - name: Verify the published Open WebUI wheel
+        id: audit
+        if: steps.plan.outputs.audit == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          last=$(git log -1 --format=%ct -- .github/release-audit.md)
+          now=$(date -u +%s)
+          if [[ $MODE != verify ]] && (( now / 86400 - ${last:-0} / 86400 < 30 )); then
+            echo 'Published wheel audit not due yet.'
+            exit 0
+          fi
+          dir=$(mktemp -d "$RUNNER_TEMP/audit.XXXXXXXX")
+          python3 -I .github/audit-wheel.py "$dir" > "$dir/report.md"
+          cat "$dir/report.md" >> "$GITHUB_STEP_SUMMARY"
+          if [[ $MODE != verify ]]; then
+            {
+              echo 'report<<END_REPORT'
+              cat "$dir/report.md"
+              echo END_REPORT
+            } >> "$GITHUB_OUTPUT"
+          fi
+
+  record-audit:
+    needs: plan
+    if: >-
+      github.repository == 'Jefferderp/open-webui' && github.ref == 'refs/heads/queue' &&
+      github.event.repository.default_branch == 'queue' && github.event_name != 'push' &&
+      inputs.mode != 'verify' && needs.plan.outputs.publish != 'true' && needs.plan.outputs.report != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: queue
+          fetch-depth: 0
+          sparse-checkout: .github
+      - name: Record only a successful, still-due audit on the verified head
+        env:
+          REPORT: ${{ needs.plan.outputs.report }}
+        run: |
+          set -euo pipefail
+          [[ $(git rev-parse HEAD) == "$GITHUB_SHA" ]]
+          path=.github/release-audit.md
+          last=$(git log -1 --format=%ct -- "$path")
+          now=$(date -u +%s)
+          if (( now / 86400 - ${last:-0} / 86400 < 30 )); then
+            echo 'Already audited.'
+            exit 0
+          fi
+          [[ -n $REPORT && ! -L $path ]]
+          printf '%s\n' "$REPORT" > "$path"
+          git add -- "$path"
+          git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+            commit -m 'Record published Open WebUI wheel integrity check' -- "$path"
+          git push origin HEAD:refs/heads/queue
+
   build:
     needs: plan
-    if: needs.plan.outputs.publish == 'true'
+    if: needs.plan.outputs.publish == 'true' && (inputs.mode || 'maintenance') == 'maintenance'
     runs-on: ubuntu-24.04
     timeout-minutes: 55
     outputs:

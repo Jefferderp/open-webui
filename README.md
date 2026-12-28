@@ -17,9 +17,11 @@
 
 **[Install from pip or roll back](MIGRATION.md)** · [Wheel releases](https://github.com/Jefferderp/open-webui/releases) · [Builds](https://github.com/Jefferderp/open-webui/actions/workflows/queue-release.yml)
 
-The `queue` branch is the fork. [FORK_VERSION](FORK_VERSION) gives the upstream version plus the fork revision. GitHub Actions checks the latest stable upstream GitHub Release every six hours and on manual runs. It tries a non-forced merge, keeps this fork’s `.github` directory, and starts each new base at `+queue.1`. For a fork-only release, increment the revision and push to `queue`.
+The `queue` branch is the fork. [FORK_VERSION](FORK_VERSION) gives the upstream version plus the fork revision. GitHub Actions checks the latest stable upstream GitHub Release daily at 06:23 UTC and on manual `maintenance` runs. It tries a non-forced merge, keeps this fork’s `.github` directory, and starts each new base at `+queue.1`. For a fork-only release, increment the revision and push to `queue`.
 
 Actions builds the wheel and tests a pip upgrade from the matching PyPI version before pushing an automatic merge and publishing to GitHub Releases. Conflicts outside `.github` or failed checks stop the update. Review failed runs, merge manually if needed, retain the fork workflows and set `FORK_VERSION` to match `package.json`. Reruns skip published versions. Automated releases trust upstream code, are not manually reviewed, and never install themselves or publish to PyPI.
+
+On the first idle check and every 30 UTC calendar days from the last [successful audit commit](.github/release-audit.md), Actions verifies the published wheel and records the result. Failures leave the clock unchanged and retry on the next idle daily check. These reports help keep scheduled Actions active. For a manual check without publishing, choose `audit` (record only if due) or `verify` (always check, never commit).
 
 The original README below describes upstream, not how to install this fork.
 
